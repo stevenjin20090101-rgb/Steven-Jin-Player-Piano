@@ -62,6 +62,7 @@ PARAMS = [
     ("spine_x",      62.0, "mm", "X of the rail-mounting face (grows with pedal_w)"),
     ("spacer",        0.0, "mm", "Spacer plates between Part B and Part A (0/2/4/8)"),
     ("motor_lip",     8.0, "mm", "Lip round the stepper's base; its front cap sits sunk in it (0 = flat)"),
+    ("panel_setback", 7.0, "mm", "MEASURE: how far the lower panel sits behind the rail's face, at the box's height"),
     ("printer_z",   250.0, "mm", "Printer build height"),
     ("scan_scale",    0.4, "",   "Scan scale = true pedal-tip height / 237"),
     ("scan_x_shift",  9.0, "mm", "Scan shift so the sustain pedal sits on X = 0"),
@@ -326,6 +327,17 @@ def layout(p):
     L["box_zb"] = L["box_z1"] - 86.0                   # bottom edge of the lid face
     L["box_z0"] = L["box_zb"] - 44.5                   # where the underside meets the spine
     L["box_y"] = (L["sp_front"], L["fl_y1"])
+    # back brace (Steven's): the box's top reaches back to the piano's lower panel, with a
+    # 70 mm cove down into the back panel; a 3 mm TPU pad on its face bears on the panel
+    L["brace_pad"], L["brace_r"] = 3.0, 70.0
+    L["brace_yb"] = p["panel_setback"] - L["brace_pad"]          # the brace's rigid face
+    L["brace_z0"] = L["box_z1"] - 46.0                           # bottom of that face
+    dy = L["brace_yb"] - L["fl_y1"]
+    R = L["brace_r"]
+    L["brace_zc"] = L["brace_z0"] - math.sqrt(max(R * R - (R - dy) ** 2, 0.0)) if 0 < dy < R else None
+    back = -L["fl_y1"]                                           # back plane to the rail face
+    L["brace_zx"] = (L["brace_zc"] + math.sqrt(R * R - (R - back) ** 2)
+                     if L["brace_zc"] is not None and dy > back else None)   # cove crosses Y = 0
     return L
 
 
@@ -370,6 +382,10 @@ def check_layout(L):
     for x in L["ins_x"]:                     # Part B's slot screws stay reachable from the front
         if x < xo and L["box_zb"] - (xo - x) < L["ins_z"][1] + 12.0 + 4.2 + 8.0:
             pr.append("box underside too low over Part B's slot screw at X %.0f" % x)
+    if L["brace_zc"] is None:
+        pr.append("no room for the back brace: panel_setback puts the panel at the frame's back")
+    elif L["brace_zx"] is not None and L["brace_zx"] - 12.0 < L["lip_z"] + L["rail_face_h"] + 3.0:
+        pr.append("the back brace's cove reaches down to the pedal rail")
     if L["jack"][2] < 60.0:
         pr.append("barrel jack under 60 mm off the floor: no room for the plug")
     if L["rail_face_h"] < 40:
@@ -412,6 +428,11 @@ def frame_body(L):
     gus = wedge_xy(S + T, fy0, S + T + 9, fy0 - 9, fz0, zt)
     D(gus, halfspace(*under))
     U(f, gus)
+    if L["brace_zc"] is not None:                         # back brace with its 70 mm cove
+        R, zc = L["brace_r"], L["brace_zc"]
+        br = box(S, L["box_xo"], fy1 - 0.01, L["brace_yb"], zc, zt)
+        D(br, cylx(fy1 + R, zc, S - 1, L["box_xo"] + 1, 2 * R))
+        U(f, br)
     # motor plate, lip to the common top
     mp = box(Xs - 27, S + T, Ys - 31.5, Ys + 31.5, mp0, zt)
     for (pt, n) in (((Xs - 27, Ys - 31.5 + 6, 0), (-1, -1, 0)), ((Xs - 27, Ys + 31.5 - 6, 0), (-1, 1, 0))):
@@ -1112,6 +1133,7 @@ def round_frame_top(root, L, body):
     zt, xo, zbx = L["box_z1"], L["box_xo"], L["box_zb"]
     y0, y1 = L["box_y"]
     fy0, fz1, sx, z0b = L["fl_y0"], L["fl_z1"], L["S"] + L["T"], L["box_z0"]
+    ybk = L["brace_yb"]
     pk = 21.6 if L["motor_lip"] > 0 else -1.0
     occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     comp = occ.component
@@ -1122,7 +1144,7 @@ def round_frame_top(root, L, body):
     bf.finishEdit()
     b = comp.bRepBodies.item(0)
     sets = {k: adsk.core.ObjectCollection.create()
-            for k in ("top", "lid face", "underside", "blend", "pocket")}
+            for k in ("top", "lid face", "back corner", "underside", "blend", "pocket")}
 
     def near(a, v):
         return abs(a - v) < 0.02
@@ -1134,11 +1156,15 @@ def round_frame_top(root, L, body):
         mx, my = (x0 + x1) / 2, (yy0 + yy1) / 2
         if near(x0, xo) and near(x1, xo):
             if ((near(yy0, y0) and near(yy1, y0)) or (near(yy0, y1) and near(yy1, y1))
-                    or (near(yy0, fy0) and near(yy1, fy0))
+                    or (near(yy0, fy0) and near(yy1, fy0)) or (near(yy0, ybk) and near(yy1, ybk))
                     or (near(z0, zt) and near(z1, zt)) or (near(z0, zbx) and near(z1, zbx))):
                 sets["lid face"].add(e)
             elif near(z0, fz1) and near(z1, fz1):
                 sets["blend"].add(e)                       # flange top into the panel
+        elif near(yy0, ybk) and near(yy1, ybk) and not (near(z0, zt) and near(z1, zt)):
+            sets["back corner"].add(e)                     # the brace's face
+        elif near(x0, L["S"]) and near(x1, L["S"]) and near(yy0, y1) and near(yy1, y1):
+            sets["back corner"].add(e)                     # spine's back corner, into the cove
         elif near(x0, sx) and near(x1, sx) and near(z0, z0b) and near(z1, z0b):
             sets["blend"].add(e)                           # underside into the spine
         elif (near(yy0, fy0) and near(yy1, fy0) and abs(x1 - x0) > 1 and abs(z1 - z0) > 1
@@ -1149,10 +1175,11 @@ def round_frame_top(root, L, body):
         elif ((near(yy0, y0) and near(yy1, y0)) or (near(yy0, y1) and near(yy1, y1))) \
                 and abs(x1 - x0) > 1 and abs(z1 - z0) > 1 and min(x0, x1) > L["S"] + L["T"] - 3.1:
             sets["underside"].add(e)
-    plan = [("top", 2.5, True), ("lid face", 1.5, False), ("underside", 2.5, False),
-            ("blend", 6.0, True), ("pocket", 1.0, False)]
+    plan = [("top", 2.5, True), ("lid face", 1.5, True), ("back corner", 2.5, True),
+            ("underside", 2.5, False), ("blend", 6.0, True), ("pocket", 1.0, False)]
     done, out = None, None
-    for keep in (["top", "lid face", "underside", "blend", "pocket"],
+    for keep in (["top", "lid face", "back corner", "underside", "blend", "pocket"],
+                 ["top", "lid face", "underside", "blend", "pocket"],
                  ["top", "lid face", "underside", "pocket"], ["top", "lid face", "pocket"],
                  ["top", "pocket"], ["pocket"]):
         fi = comp.features.filletFeatures.createInput()
@@ -1220,7 +1247,14 @@ def interference(parts, L):
     return report
 
 
+def back_pad_body(L):
+    """TPU pad glued on the back brace's face; the only thing that touches the panel."""
+    z0, zt, yb = L["brace_z0"], L["box_z1"], L["brace_yb"]
+    return rbox_y(L["S"] + 4, L["box_xo"] - 4, yb, yb + L["brace_pad"], z0 + 4, zt - 4, 2.0)
+
+
 PRINT_POSE = {
+    "Back pad": ((1, 0, 0), 90),
     "Piano mount": ((1, 0, 0), 90),          # on its front face; the tongue stands up
     "Spacer 4 mm": ((1, 0, 0), 90),
     "Electronics box lid": ((0, 1, 0), -90),
@@ -1277,6 +1311,7 @@ def run(_context):
         ("Coupler shield", coupler_shield_body(L), CF, "PETG"),
         ("Driver cap", driver_cap_body(L), CF, "PETG"),
         ("Up-stop bumper", up_b, TPU, "TPU 95A"),
+        ("Back pad", back_pad_body(L), TPU, "TPU 95A"),
         ("Down-stop cap", dn_b, TPU, "TPU 95A"),
     ]
     moving_printed = [

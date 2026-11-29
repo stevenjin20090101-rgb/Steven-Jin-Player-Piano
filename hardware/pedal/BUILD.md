@@ -20,6 +20,10 @@ The design has two parts:
 - **Underneath:** the underside slopes 45° down into the spine. The flange's plate carries
   on up into the box as one back panel, blended where they meet. The 12 V brick plugs into
   a barrel jack pointing down out of that slope.
+- **Back brace:** at the top, the box reaches back to the piano's lower panel. A 70 mm cove
+  sweeps it down into the back panel. A 3 mm gray TPU pad on its face bears on the panel,
+  so the tower leans on the piano instead of only hanging off Part A. It stays well clear
+  of the pedal rail.
 
 The mechanism is left open by choice. Only what spins or can be fiddled with is covered:
 - a TPU bellows over the lead screw. Both ends are recessed: the bottom ring sits on the
@@ -40,7 +44,7 @@ The mechanism is left open by choice. Only what spins or can be fiddled with is 
 | `cad/level_scan.py` | The same scan levelling as a stand-alone script. |
 | `pedal-actuator.f3d` | The Fusion design (9 MB). It has the scan, the parameters, both joints and a hidden print layout. |
 | `pedal-actuator.step` | The assembly with every bought part modelled (12 MB: the lead screw has its real thread). |
-| `stl/*.stl` | 17 printed parts, already turned to their print orientation, in mm. |
+| `stl/*.stl` | 18 printed parts, already turned to their print orientation, in mm. |
 
 **Frame:** X is the player's right, Y points into the piano (Y = 0 is the pedal rail's
 front face), and Z is up from the floor, in mm. The sustain pedal's press point is X = 0.
@@ -66,12 +70,13 @@ true scale lies between 0.4 and 0.7, and both ends build clean.
 | 6 | `mount_depth` | How far back the rail's underside is solid wood: Part A's tongue and its screws go there | 60 |
 | 7 | — | How thick the rail is, so 32 mm deck screws don't come through | — |
 | 8 | — | Force to press point 1 to full lift (kitchen scale), and the force near the top as it rises | — |
+| 9 | `panel_setback` | At the height of the box's top (about 210–255 mm up at the placeholders), how far the lower panel sits **behind** the rail's front face | 7 |
 
 The only thing that really matters is the pedal's height **relative to the rail**: #1
 minus #4. Part B's ±12 mm slots absorb small errors.
 
 **To update the model:**
-1. In Fusion, go to Modify › Change Parameters and enter #1–#6.
+1. In Fusion, go to Modify › Change Parameters and enter #1–#6 and #9.
 2. Set `scan_scale` = #1 ÷ 237, and `scan_x_shift` = 22.5 × `scan_scale`.
 3. Run the script.
 4. Its report must end with `interference: none` and `layout problems: none`.
@@ -166,12 +171,12 @@ Every STL is exported in its print orientation. Drop it on the bed as it is.
 
 | Part | Material | Notes |
 |---|---|---|
-| `frame` | PA6-CF | 120 × 104 × 214 mm, upright, motor lip on top, with the electronics box built in. Brim. Support under the up-stop block and inside the box under its roof (a 41 mm span). The box's underside, the corner fill and the flange's chamfer are all 45° and need none. |
+| `frame` | PA6-CF | 120 × 118 × 214 mm, upright, motor lip on top, with the electronics box built in. Brim. Support under the up-stop block and inside the box under its roof (a 41 mm span). The box's underside, the corner fill and the flange's chamfer are all 45° and need none. |
 | `pusher-arm`, `pad` | PA6-CF | Flat bottoms down |
 | `piano-mount` | PA6-CF | 84 × 65 × 70 mm, on its front face. The tongue stands up. |
 | `bellows-shelf`, `endstop-bracket`, `shaft-collar`, `5-8-mm-shaft-sleeve` | PA6-CF | 100 % infill |
 | `electronics-box-lid`, `coupler-shield`, `driver-cap`, `tail-cap`, `spacer-4-mm` | PETG (black) | The lid must be PETG, not CF: the XIAO's antenna is behind it. Print the spacer as 2, 4 or 8 mm (scale Z) only if you need one. |
-| `screw-bellows`, `pad-cushion`, `up-stop-bumper`, `down-stop-cap` | **TPU 95A** (gray) | 0.2 mm, 2 walls, 20 mm/s, no retraction |
+| `screw-bellows`, `pad-cushion`, `up-stop-bumper`, `down-stop-cap`, `back-pad` | **TPU 95A** (gray) | 0.2 mm, 2 walls, 20 mm/s, no retraction |
 
 **PA6-CF:**
 - Dry it at 80 °C for 8–12 h before printing.
@@ -255,7 +260,8 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
       drops from its connector into the slot in the box's top.
    5. Screw the lid on (four M3×8).
 9. Set the SERVO42C menu (§2). **Then** push the driver cap on.
-10. Glue the TPU cushion under the pad, and bolt the pad on.
+10. Glue the TPU cushion under the pad, and bolt the pad on. Stick the TPU back pad on the
+    back brace's face (thin VHB or CA).
 
 ## 7. Wiring
 
@@ -280,6 +286,8 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
    2. Slide Part B until a 3 mm card just passes between the cushion and the pedal.
    3. Tighten the four bolts.
    4. Add spacer plates if it needs to stand further from the rail.
+   5. The back pad should just touch the lower panel. If there's a gap, print the pad
+      thicker; if it presses hard, thinner. It's there to brace, not to clamp.
 4. **Pad:** slide it along the pedal in its slots to the press point, then tighten.
 5. **Down stop:**
    1. Jog down until the dampers fully clear the strings.
