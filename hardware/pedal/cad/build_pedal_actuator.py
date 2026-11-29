@@ -314,7 +314,8 @@ def layout(p):
     # inserts use the rail's lower 60 mm; the flange matches Part A's whole face
     ih = min(p["rail_face_h"], 60.0)
     L["ins_z"] = [lz + 16.0, lz + ih - 16.0]
-    L["fl_z0"], L["fl_z1"] = lz - 10.0, lz + p["rail_face_h"]
+    # (and always 4 mm above the slot counterbores, so they never break out of the top)
+    L["fl_z0"], L["fl_z1"] = lz - 10.0, lz + max(p["rail_face_h"], ih + 4.0)
     # frame bottom
     L["z_fb"] = min(L["rail_z0"], L["ds_block_top"] - 18.0, L["fl_z0"]) - 3.0
     # electronics box, built into the frame beside the spine. Its top is flush with the
@@ -398,17 +399,19 @@ def frame_body(L):
     for (pt, n) in (((S + T + 8, fr + 6, 0), (1, -1, 0)), ((S + T + 8, yb - 6, 0), (1, 1, 0))):
         D(foot, halfspace(pt, n))
     U(f, foot)
-    # flange to Part A: 10 mm, Part A's face outline, bevelled underneath to print unsupported
+    # flange to Part A: 10 mm, Part A's face outline, a 6 mm chamfer under its front edge
     fy0, fy1, fz0, fz1 = L["fl_y0"], L["fl_y1"], L["fl_z0"], L["fl_z1"]
+    under = ((0, fy0, fz0 + 6.0), (0, -1, -1))
     fl = rbox_y(S, L["m_x1"], fy0, fy1, fz0, fz1, 3.0)
-    D(fl, halfspace((0, fy0, fz0 + 10.0), (0, -1, -1)))
+    D(fl, halfspace(*under))
     fl_keep = tbm.copy(fl)
     U(f, fl)
-    gus = wedge_xy(S + T, fy0, S + T + 10, fy0 - 10, fz0 + 10, fz1)        # into the spine
-    xr = (L["ins_x"][0] + L["ins_x"][1]) / 2                               # rib between the slots
-    rib = box(xr - 2.5, xr + 2.5, fy0 - 12, fy0 + 0.01, fz0 + 10, zt)      # runs up into the box
-    D(rib, halfspace((xr, fy0 - 12, fz0 + 10), (0, -1, -1)))
-    U(f, gus, rib)
+    # the flange's plate carries on up into the box, so the back is one panel from the
+    # flange to the top, and the box sits on it; a 45 deg fill runs up the spine corner
+    U(f, box(S, L["box_xo"], fy0, fy1, fz0 + 6.0, zt))
+    gus = wedge_xy(S + T, fy0, S + T + 9, fy0 - 9, fz0, zt)
+    D(gus, halfspace(*under))
+    U(f, gus)
     # motor plate, lip to the common top
     mp = box(Xs - 27, S + T, Ys - 31.5, Ys + 31.5, mp0, zt)
     for (pt, n) in (((Xs - 27, Ys - 31.5 + 6, 0), (-1, -1, 0)), ((Xs - 27, Ys + 31.5 - 6, 0), (-1, 1, 0))):
@@ -1100,12 +1103,15 @@ def round_frame_top(root, L, body):
     back, so the assembly, the interference check and frame.stl all get them:
       2.5 mm  the common top's outer edges (motor lip, spine, box) and the cable slot
       1.5 mm  the box's lid face, round its outside (the lid sits in a 2.5 mm rebate)
-      2.5 mm  the box underside's front and back edges
+      2.5 mm  the box underside's front edge
+      6.0 mm  blends where the underside runs into the spine and the back panel, and
+              where the flange's top runs into the panel, so they read as one surface
       1.0 mm  lead-in on the motor pocket
     If Fusion can't blend a set, it drops the last sets one at a time and says so."""
     Xs, Ys = L["Xs"], L["Ys"]
     zt, xo, zbx = L["box_z1"], L["box_xo"], L["box_zb"]
     y0, y1 = L["box_y"]
+    fy0, fz1, sx, z0b = L["fl_y0"], L["fl_z1"], L["S"] + L["T"], L["box_z0"]
     pk = 21.6 if L["motor_lip"] > 0 else -1.0
     occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     comp = occ.component
@@ -1115,7 +1121,8 @@ def round_frame_top(root, L, body):
     comp.bRepBodies.add(body, bf)
     bf.finishEdit()
     b = comp.bRepBodies.item(0)
-    sets = {k: adsk.core.ObjectCollection.create() for k in ("top", "lid face", "underside", "pocket")}
+    sets = {k: adsk.core.ObjectCollection.create()
+            for k in ("top", "lid face", "underside", "blend", "pocket")}
 
     def near(a, v):
         return abs(a - v) < 0.02
@@ -1127,16 +1134,26 @@ def round_frame_top(root, L, body):
         mx, my = (x0 + x1) / 2, (yy0 + yy1) / 2
         if near(x0, xo) and near(x1, xo):
             if ((near(yy0, y0) and near(yy1, y0)) or (near(yy0, y1) and near(yy1, y1))
+                    or (near(yy0, fy0) and near(yy1, fy0))
                     or (near(z0, zt) and near(z1, zt)) or (near(z0, zbx) and near(z1, zbx))):
                 sets["lid face"].add(e)
+            elif near(z0, fz1) and near(z1, fz1):
+                sets["blend"].add(e)                       # flange top into the panel
+        elif near(x0, sx) and near(x1, sx) and near(z0, z0b) and near(z1, z0b):
+            sets["blend"].add(e)                           # underside into the spine
+        elif (near(yy0, fy0) and near(yy1, fy0) and abs(x1 - x0) > 1 and abs(z1 - z0) > 1
+              and min(x0, x1) > sx - 0.1):
+            sets["blend"].add(e)                           # underside into the back panel
         elif near(z0, zt) and near(z1, zt):
             sets["pocket" if abs(mx - Xs) <= pk and abs(my - Ys) <= pk else "top"].add(e)
         elif ((near(yy0, y0) and near(yy1, y0)) or (near(yy0, y1) and near(yy1, y1))) \
-                and abs(x1 - x0) > 1 and abs(z1 - z0) > 1 and min(x0, x1) > L["S"] + L["T"] - 0.1:
+                and abs(x1 - x0) > 1 and abs(z1 - z0) > 1 and min(x0, x1) > L["S"] + L["T"] - 3.1:
             sets["underside"].add(e)
-    plan = [("top", 2.5, True), ("lid face", 1.5, False), ("underside", 2.5, False), ("pocket", 1.0, False)]
+    plan = [("top", 2.5, True), ("lid face", 1.5, False), ("underside", 2.5, False),
+            ("blend", 6.0, True), ("pocket", 1.0, False)]
     done, out = None, None
-    for keep in (["top", "lid face", "underside", "pocket"], ["top", "lid face", "pocket"],
+    for keep in (["top", "lid face", "underside", "blend", "pocket"],
+                 ["top", "lid face", "underside", "pocket"], ["top", "lid face", "pocket"],
                  ["top", "pocket"], ["pocket"]):
         fi = comp.features.filletFeatures.createInput()
         for (k, r, chain) in plan:

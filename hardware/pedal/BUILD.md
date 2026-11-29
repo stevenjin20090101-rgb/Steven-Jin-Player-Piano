@@ -17,8 +17,9 @@ The design has two parts:
   Part A's face, so the two parts read as one block.
 - **One lid:** only a flat PETG lid comes off. The XIAO sits right behind it, so carbon
   fibre doesn't block its Bluetooth.
-- **Underneath:** the underside slopes 45° down into the spine, and a rib ties it into the
-  flange. The 12 V brick plugs into a barrel jack pointing down out of that slope.
+- **Underneath:** the underside slopes 45° down into the spine. The flange's plate carries
+  on up into the box as one back panel, blended where they meet. The 12 V brick plugs into
+  a barrel jack pointing down out of that slope.
 
 The mechanism is left open by choice. Only what spins or can be fiddled with is covered:
 - a TPU bellows over the lead screw. Both ends are recessed: the bottom ring sits on the
@@ -165,7 +166,7 @@ Every STL is exported in its print orientation. Drop it on the bed as it is.
 
 | Part | Material | Notes |
 |---|---|---|
-| `frame` | PA6-CF | 120 × 104 × 214 mm, upright, motor lip on top, with the electronics box built in. Brim. Support under the up-stop block and inside the box under its roof (a 41 mm span). The box's underside, the flange and the rib are all 45° and need none. |
+| `frame` | PA6-CF | 120 × 104 × 214 mm, upright, motor lip on top, with the electronics box built in. Brim. Support under the up-stop block and inside the box under its roof (a 41 mm span). The box's underside, the corner fill and the flange's chamfer are all 45° and need none. |
 | `pusher-arm`, `pad` | PA6-CF | Flat bottoms down |
 | `piano-mount` | PA6-CF | 84 × 65 × 70 mm, on its front face. The tongue stands up. |
 | `bellows-shelf`, `endstop-bracket`, `shaft-collar`, `5-8-mm-shaft-sleeve` | PA6-CF | 100 % infill |
