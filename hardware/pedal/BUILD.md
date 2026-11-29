@@ -11,6 +11,15 @@ The design has two parts:
 
 **Nothing touches the floor,** so the floor height doesn't matter.
 
+**The control box is part of the frame**, one PA6-CF print:
+- **One block:** the box shares the spine's wall, and its top is flush with the motor lip.
+  Its back is flush with the 10 mm flange that bolts to Part A, and that flange matches
+  Part A's face, so the two parts read as one block.
+- **One lid:** only a flat PETG lid comes off. The XIAO sits right behind it, so carbon
+  fibre doesn't block its Bluetooth.
+- **Underneath:** the underside slopes 45° down into the spine, and a rib ties it into the
+  flange. The 12 V brick plugs into a barrel jack pointing down out of that slope.
+
 The mechanism is left open by choice. Only what spins or can be fiddled with is covered:
 - a TPU bellows over the lead screw. Both ends are recessed: the bottom ring sits on the
   brass nut's flange in a pocket in the arm, flush with its top, and the top ring presses
@@ -29,8 +38,8 @@ The mechanism is left open by choice. Only what spins or can be fiddled with is 
 | `cad/build_pedal_actuator.py` | Builds everything in Fusion from named parameters, checks collisions at home and at both stops, makes the joints, and exports. It is the source of truth. |
 | `cad/level_scan.py` | The same scan levelling as a stand-alone script. |
 | `pedal-actuator.f3d` | The Fusion design (9 MB). It has the scan, the parameters, both joints and a hidden print layout. |
-| `pedal-actuator.step` | The assembly with every bought part modelled (13 MB: the lead screw has its real thread). |
-| `stl/*.stl` | 18 printed parts, already turned to their print orientation, in mm. |
+| `pedal-actuator.step` | The assembly with every bought part modelled (12 MB: the lead screw has its real thread). |
+| `stl/*.stl` | 17 printed parts, already turned to their print orientation, in mm. |
 
 **Frame:** X is the player's right, Y points into the piano (Y = 0 is the pedal rail's
 front face), and Z is up from the floor, in mm. The sustain pedal's press point is X = 0.
@@ -39,6 +48,7 @@ front face), and Z is up from the floor, in mm. The sustain pedal's press point 
 - Drag the "Moving carriage" to run the arm through its stroke (joint *Carriage stroke*,
   −24 to +2.5 mm).
 - Drag Part B to slide it on Part A (joint *Part B height on Part A*, ±12 mm).
+- Everything else is grounded, so a drag can only move those two along their joints.
 
 ## 1. Measuring sheet (at the school piano)
 
@@ -66,9 +76,10 @@ minus #4. Part B's ±12 mm slots absorb small errors.
 4. Its report must end with `interference: none` and `layout problems: none`.
 5. Run `export()`.
 
-**What adapts by itself:** the pad widens with the pedal, the frame steps sideways for a
-wide pedal or pad, and the electronics box moves up to clear the flange. The frame stays
-under 250 mm tall.
+**What adapts by itself:** the pad widens with the pedal, and the frame steps sideways for
+a wide pedal or pad. The box rides with the motor plate, since its top is the plate's top.
+The flange follows Part A's face. The frame stays under 250 mm tall: 214 mm at scale 0.4,
+225 at 0.7.
 
 ## 2. Safety (unattended school install)
 
@@ -119,7 +130,8 @@ watchdog, and hold EN low at boot. That is the BLE node session's work.
 - Seeed XIAO ESP32C6
 - LM2596S with voltmeter (Frienda 4-pack)
 - ALITOVE 12 V 5 A brick
-- XHF nylon cable glands (¼″ NPT)
+- CENTROPOWER 5.5 × 2.1 mm plug pairs. One female, with its screw terminals, is the box's
+  power socket.
 - WAGO 221 lever nuts
 - Heat-set inserts: Ktehloy M3 × 6 × 5 and M5 × 8 × 7, ruthex M4 × 8.1
 - Screws: Fgruh M3–M6 socket-head kit, M4×18 button heads, M3 nuts
@@ -141,8 +153,9 @@ watchdog, and hold EN low at boot. That is the BLE node session's work.
 | 2 | M4×12 | KP08 |
 | 2 + 2 + 2 | M3×10 | Shelf; endstop bracket; coupler shield |
 | 2 | M3×8 | Endstop board under its bracket |
-| 4 + 4 + 4 | M3×8, M3×8, M3×6 | Box to spine; lid; LM2596 standoffs |
-| 4 | M4×16 + washers | Part B to Part A. Use longer ones if you add spacers. |
+| 4 + 4 | M3×8, M3×6 | Lid; LM2596 standoffs |
+| 1 | Zip tie, ≤ 4 mm | Barrel jack in its boss |
+| 4 | M4×16 + washers | Part B to Part A, seated in the 4 mm counterbores, so the 10 mm flange still takes M4×16. Use longer ones if you add spacers. |
 | 1 + 1 | M5×25 + M5 nut | Down stop + jam nut |
 | 1 + 1 | M3×8 + M3 nut | Collar set screw |
 
@@ -152,11 +165,11 @@ Every STL is exported in its print orientation. Drop it on the bed as it is.
 
 | Part | Material | Notes |
 |---|---|---|
-| `frame` | PA6-CF | 110 × 104 × 214 mm, upright, motor lip on top. Brim. Support only under the up-stop block. |
+| `frame` | PA6-CF | 120 × 104 × 214 mm, upright, motor lip on top, with the electronics box built in. Brim. Support under the up-stop block and inside the box under its roof (a 41 mm span). The box's underside, the flange and the rib are all 45° and need none. |
 | `pusher-arm`, `pad` | PA6-CF | Flat bottoms down |
 | `piano-mount` | PA6-CF | 84 × 65 × 70 mm, on its front face. The tongue stands up. |
 | `bellows-shelf`, `endstop-bracket`, `shaft-collar`, `5-8-mm-shaft-sleeve` | PA6-CF | 100 % infill |
-| `electronics-box`, `-lid`, `coupler-shield`, `driver-cap`, `tail-cap`, `spacer-4-mm` | PETG (black) | Print the spacer as 2, 4 or 8 mm (scale Z) only if you need one |
+| `electronics-box-lid`, `coupler-shield`, `driver-cap`, `tail-cap`, `spacer-4-mm` | PETG (black) | The lid must be PETG, not CF: the XIAO's antenna is behind it. Print the spacer as 2, 4 or 8 mm (scale Z) only if you need one. |
 | `screw-bellows`, `pad-cushion`, `up-stop-bumper`, `down-stop-cap` | **TPU 95A** (gray) | 0.2 mm, 2 walls, 20 mm/s, no retraction |
 
 **PA6-CF:**
@@ -180,6 +193,10 @@ Every STL is exported in its print orientation. Drop it on the bed as it is.
 | Driver cap on the motor | 0.15 per side (push fit) |
 | Motor pocket in the plate's lip (`motor_lip`, 8 deep) | 42.9 square with 4.5 chamfered corners, for the 42.3 front cap |
 | Coupler shield channel | Ø25 round the Ø19 coupler |
+| Barrel jack boss | Ø12.4 bore for the socket end, then a 13.4 × 14.4 pocket for the terminal block. Sized for the generic 38 × 14 × 13 female: **measure yours** and tell me if it differs. |
+| XIAO cradle | 21 × 17.8 board flat against it. Ledges hold the ends, the long edges stay free for wires, and the lid stops it 0.5 mm off the USB-C. |
+| Lid in its rebate | 0.2 per side, 2.5 deep, flush |
+| Part B slot counterbores | 8.4 wide, 4 deep from the front |
 | 5→8 sleeve | OD 7.9 in the 8 mm bore, ID 5.15 with a key for the shaft's flat |
 | Endstop slot vs blade | 6.3 vs 2.0 |
 | Cable openings | Every guide and pass-through is ≥ 10 × 8 mm, so an XH 3- or 6-pin plug goes through it |
@@ -192,11 +209,10 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
 
 | Part | Inserts |
 |---|---|
-| Frame | 18 M3, 2 M4 (KP08), 1 M5 (down stop) |
+| Frame | 22 M3 (4 of them in the box: lid and LM2596), 2 M4 (KP08), 1 M5 (down stop) |
 | Arm | 2 M3 (tail cap) |
 | Pad | 2 M3 |
 | Endstop bracket | 2 M3 |
-| Box | 8 M3 (lid and LM2596) |
 | Part A | 4 M4 |
 
 **Order of assembly:**
@@ -215,6 +231,8 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
 5. Push the 5→8 sleeve onto the motor shaft, key on the flat. Fit the coupler. Lower the
    motor into the pocket in the plate's lip, so its front cap sits sunk in it, with the
    6-pin connector toward the electronics box. Screw it from below and tighten the coupler.
+   The two screws over the spine go in through side pockets under the plate: slip each
+   screw in from the mechanism side, and turn it up with the short arm of an L-key.
 6. **Align:**
    1. Run the arm through its full stroke by hand.
    2. Tighten the KP08 and nut screws at mid-stroke.
@@ -226,19 +244,22 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
    reaches). Take it off again whenever you need the coupler or motor screws. Fit the
    endstop bracket, then the sensor (blade through
    the slot, not touching). Fit both stop bumpers and the M5 down stop with its TPU cap.
-8. **Electronics:**
-   1. LM2596 on its standoffs, display facing the lid's window.
-   2. XIAO in its cradle, USB-C to the lid.
-   3. The gland in the box floor.
-   4. Route the endstop cable through the spine's pass-through straight into the box, and
-      the motor cable down through the ring into the box's top slot.
-   5. Box onto the spine, then the lid.
+8. **Electronics** (the box is open on the lid side):
+   1. LM2596 on its standoffs on the spine face, display facing out.
+   2. Barrel jack: socket end down into the boss in the box floor, screws facing you. Zip
+      tie it through the channel behind it.
+   3. XIAO flat in its cradle at the top, parts facing you, USB-C down. Plug USB-C in here
+      to flash it; the lid has to come off for that.
+   4. The endstop cable comes straight through the spine's pass-through. The motor cable
+      drops from its connector into the slot in the box's top.
+   5. Screw the lid on (four M3×8).
 9. Set the SERVO42C menu (§2). **Then** push the driver cap on.
 10. Glue the TPU cushion under the pad, and bolt the pad on.
 
 ## 7. Wiring
 
-1. Cut the plug off the 12 V brick. Take its cable in through the gland and onto a WAGO 221.
+1. The 12 V brick plugs into the barrel jack under the box. Inside, the jack's two
+   terminals go to a WAGO 221 (centre pin = +12 V on these, but check with a meter).
 2. Feed the SERVO42C's V+/GND and the LM2596's input from that WAGO.
 3. Set the LM2596 to **5.0 V**; its own display shows it. Seal the pot, then feed the
    XIAO's 5V and GND.
@@ -290,6 +311,11 @@ Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
   (8 mm per turn).
 - Renders for this note are still to come. Fusion had another design in front when this
   version was built.
+- **Measure the barrel jack** (overall length, socket diameter and length, block width and
+  height). The boss is drawn for the common 38 × 14 × 13 mm female; CENTROPOWER doesn't
+  publish a drawing.
+- The XIAO's outline (21 × 17.8) is Seeed's. Its thickness and part positions are from the
+  standard XIAO layout; check the USB-C clears the lid when it's in.
 - **Follow-up (its own session):** the C6 BLE firmware, the app link, `PEDAL_NODE_PCB.md`,
   and what replaces the hobby-servo code in `src/pedal.cpp`.
 
