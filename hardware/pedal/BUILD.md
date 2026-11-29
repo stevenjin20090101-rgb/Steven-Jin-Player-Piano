@@ -1,312 +1,296 @@
 # Sustain-pedal actuator — build note
 
-**Status: CAD v2, 2026-11-28. Printable now. The piano-side sizes are placeholders until
-they're measured at the school piano (§1).** It presses the sustain pedal's foot from outside
-the piano. Nothing is drilled, and nothing on the piano is opened.
+**Status: CAD v3, 2026-11-28. Printable now. The piano-side sizes are placeholders until
+they're measured at the school piano (§1).**
 
-The mechanism is left open on purpose (Steven's call). Only what spins or can be fiddled
-with is covered:
-- a TPU bellows over the lead screw;
+The design has two parts:
+- **Part A, the piano mount,** is screwed to the piano once: countersunk deck screws go up
+  into the pedal rail's underside and into its face.
+- **Part B, the actuator,** hangs from Part A on four M4 bolts through vertical slots into
+  Part A's heat-set inserts. That gives ±12 mm of height adjustment at install.
+
+**Nothing touches the floor,** so the floor height doesn't matter.
+
+The mechanism is left open by choice. Only what spins or can be fiddled with is covered:
+- a TPU bellows over the lead screw. Both ends are recessed: the bottom ring sits on the
+  brass nut's flange in a pocket in the arm, flush with its top, and the top ring presses
+  into the shelf;
 - a cap on the screw's tail;
-- a shield round the coupler;
+- a solid shield round the coupler: a block with a channel down its middle, open toward
+  the spine;
 - a cap over the motor driver's buttons.
 
 > Part of the Player Piano project. © 2026 Steven Jin — see [`../../LICENSE`](../../LICENSE).
-
-![At the placeholder sizes](renders/mechanism.png)
-![If the scan's true scale is 0.7: same parts, plus a riser](renders/scale-0.7-with-riser.png)
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `cad/build_pedal_actuator.py` | Builds everything in Fusion from named parameters, re-scales the scan, checks collisions at home and at both stops, and exports. It is the source of truth. |
+| `cad/build_pedal_actuator.py` | Builds everything in Fusion from named parameters, checks collisions at home and at both stops, makes the joints, and exports. It is the source of truth. |
 | `cad/level_scan.py` | The same scan levelling as a stand-alone script. |
-| `pedal-actuator.f3d` | The Fusion design, with the scan, the parameters and a hidden print layout. |
-| `pedal-actuator.step` | The assembly, printed and bought parts together. |
-| `stl/*.stl` | One file per printed part, already turned to its print orientation, in mm. |
+| `pedal-actuator.f3d` | The Fusion design (9 MB). It has the scan, the parameters, both joints and a hidden print layout. |
+| `pedal-actuator.step` | The assembly with every bought part modelled (13 MB: the lead screw has its real thread). |
+| `stl/*.stl` | 18 printed parts, already turned to their print orientation, in mm. |
 
-**Frame:** X is the player's right, Y points into the piano (Y = 0 is the front face of
-the rail the pedals come through), and Z is up from the floor, in mm. The sustain pedal's
-press point is X = 0.
+**Frame:** X is the player's right, Y points into the piano (Y = 0 is the pedal rail's
+front face), and Z is up from the floor, in mm. The sustain pedal's press point is X = 0.
+
+**Joints in Fusion:**
+- Drag the "Moving carriage" to run the arm through its stroke (joint *Carriage stroke*,
+  −24 to +2.5 mm).
+- Drag Part B to slide it on Part A (joint *Part B height on Part A*, ±12 mm).
 
 ## 1. Measuring sheet (at the school piano)
 
-The Polycam scan isn't to size. Its true scale lies between 0.4 and 0.7. The placeholders
-assume 0.4. Measure with the **pedal up**, in mm:
+Measure with the pedal up, in mm. The placeholders assume the scan's scale is 0.4. Its
+true scale lies between 0.4 and 0.7, and both ends build clean.
 
 | # | Parameter | What to measure | Placeholder |
 |---|---|---|---|
 | 1 | `pedal_top` | Top of the sustain pedal, 55 mm out from the rail, above the floor | 95 |
-| 2 | `pedal_travel` | How far that point goes down until the dampers fully clear the strings (watch them) | 20 |
+| 2 | `pedal_travel` | How far that point goes down until the dampers fully clear the strings | 20 |
 | 3 | `pedal_w` | Pedal width at that point | 34 |
-| 4 | `lip_z` | Bottom edge of the wooden rail the pedals come through, above the floor | 66 |
-| 5 | — | Force to press that point to full lift (kitchen scale). Also the force near the top as it rises. | — |
-| 6 | — | How far the pedal sticks out of the rail (for the record) | — |
+| 4 | `lip_z` | Underside of the pedal rail, above the floor | 66 |
+| 5 | `rail_face_h` | Height of the pedal rail's front face (at least 40) | 55 |
+| 6 | `mount_depth` | How far back the rail's underside is solid wood: Part A's tongue and its screws go there | 60 |
+| 7 | — | How thick the rail is, so 32 mm deck screws don't come through | — |
+| 8 | — | Force to press point 1 to full lift (kitchen scale), and the force near the top as it rises | — |
 
-Also confirm:
-- **Is that rail part of the case?** It must not be a removable panel.
-- **Does the left pedal sit lower than the sustain pedal?** It did in the scan.
-- **Coupler bore:** 5 or 8 mm?
-- **The T8 screw is 4-start:** 8 mm of travel per turn.
+The only thing that really matters is the pedal's height **relative to the rail**: #1
+minus #4. Part B's ±12 mm slots absorb small errors.
 
 **To update the model:**
-1. In Fusion, go to Modify › Change Parameters and enter measurements 1–4.
-2. Set `scan_scale` = measurement 1 ÷ 237.
-3. Set `scan_x_shift` = 22.5 × `scan_scale`.
-4. Run `cad/build_pedal_actuator.py` (Utilities › Scripts and Add-Ins). It re-imports the scan
-   from `~/Downloads/Steinway Paddle/` at the new scale.
-5. Its report must end with `interference: none` and `layout problems: none`.
-6. Run `export()` (or ask Claude) to refresh the STLs, STEP and f3d.
+1. In Fusion, go to Modify › Change Parameters and enter #1–#6.
+2. Set `scan_scale` = #1 ÷ 237, and `scan_x_shift` = 22.5 × `scan_scale`.
+3. Run the script.
+4. Its report must end with `interference: none` and `layout problems: none`.
+5. Run `export()`.
 
-**What adapts by itself:**
-- The pad widens to `pedal_w` + 10.
-- The frame steps sideways to clear a wide pedal.
-- If the frame would be taller than `printer_z` (250 mm), the extra height goes into a
-  separate **riser** under it, and the frame still prints upright in one piece.
-- `press_y` (default −55) can be anywhere from about −31 to −66. Pressing closer to the
-  rail means less travel and a stronger push-back from the pedal's spring, which helps
-  power-off return.
-
-The script checks both ends of the scale range: 0.4 builds as drawn, and 0.7 builds with a
-65 mm riser. Both come out with no collisions.
+**What adapts by itself:** the pad widens with the pedal, the frame steps sideways for a
+wide pedal or pad, and the electronics box moves up to clear the flange. The frame stays
+under 250 mm tall.
 
 ## 2. Safety (unattended school install)
 
 **What the design guarantees:**
-- **Push only.** The felt pad rests on the pedal. Nothing hooks around the pedal, so the
-  unit can press but never pull or hold.
-- **Zero force at rest.** At home the pad is 3 mm above the pedal.
+- **Push only.** The pad's TPU cushion rests on the pedal. Nothing hooks around it, so it
+  can press but never pull or hold. At rest it's 3 mm above the pedal: no load while idle.
 - **Power off means pedal up.** The Tr8×8 screw is back-drivable, and the SERVO42C's shaft
-  turns freely when it's disabled or unpowered. The piano's spring pushes the pad, nut and
-  screw back up.
+  turns freely when it's disabled or unpowered, so the piano's spring returns the pedal.
   - §9 test 2 proves there's enough margin.
-  - If there isn't, fit a return spring to the two spare M3 inserts at the spine's front
-    edge.
-- **Hard stops at both ends, inside the actuator, frame to arm.**
-  - The up stop sits 2.5 mm above home.
-  - The down stop is an M5 screw set to full damper lift + 1 mm, short of the pedal's own
-    bottom-out.
-  - The motor can push about 190 N, so the stops are what protect the piano.
+  - If there isn't, the spine has two spare M3 inserts for a return spring.
+- **Hard stops at both ends, inside the actuator.**
+  - The up stop sits 2.5 mm above home, with a TPU bumper.
+  - The down stop is an M5 screw with a TPU cap. Set it to full damper lift + 1 mm, short of
+    where the pedal bottoms out. The motor can push about 190 N; the stops protect the piano.
   - The optical endstop is the home sensor, not a barrier.
-- **The push load never reaches the motor.** It goes nut → screw → 8 mm collar → KP08
-  bearing → frame. The motor only supplies torque, through the coupler.
-- **The piano holds it, in compression.** The pedal pushes the unit up, and the lip
-  bracket's tongue bears up under the pedal rail. The VHB only keeps it in place.
-- **What's covered:**
-  - The lead screw: the bellows above the nut and the cap on its tail.
-  - The coupler and collar: the shield.
-  - The SERVO42C's OLED and menu buttons: the driver cap, so nobody can change `En` or
-    `Protect` by poking it.
-- **Left open by choice:** the pad over the pedal, and the arm moving past its two stops.
-  - A foot on the pedal under the pad, or a finger at a stop, gets pressed.
-  - What limits it: `Ma` set no higher than the pedal needs, `Protect` on, a felt pad, and
-    chamfered pad edges.
-  - Put a label on the unit.
+- **The push never reaches the motor.** It goes nut → screw → printed collar → KP08
+  bearing → frame. The motor only supplies torque.
+- **The piano holds it in compression.** The pedal pushes Part B up into Part A, and Part A
+  up into the rail. The deck screws only carry the unit's weight.
+- **Covered:** the screw (bellows and tail cap), the coupler and collar (shield), and the
+  driver's OLED and buttons (cap), so nobody can change `En` or `Protect`.
+- **Left open by choice:** the pad over the pedal, and the arm moving past its stops.
+  `Ma` set no higher than needed, `Protect` on, the soft cushion and rounded pad edges
+  limit a pinch. Put a label on it.
 
-**Must do (each closes a real failure):**
-1. **SERVO42C menu `En` = H (active high), plus a 10 kΩ pull-down from EN to GND.** MKS
-   ships EN active-low. On that default, a C6 that's off, booting or crashed would leave the
-   motor *enabled*. Never select `Hold`.
-2. **`Protect` = Enable**, so the driver lets go on a sustained stall.
-3. Set **`Ma`** as low as still presses the pedal reliably. Start at 800 mA. That also caps
-   the pinch force.
-4. Use a **UL-listed 24 V brick**, with a **2 A slow-blow fuse** and a **P6KE30A TVS** at
-   the jack.
-5. **No PLA.** The motor runs at 60–80 °C. The frame and arm are PA6-CF; the box and caps
-   are PETG; the bellows is TPU.
-6. **VHB on bare wood or the case**, never on a polished finish.
-7. **Label:** *Piano pedal machine — keep feet and hands clear. To stop: pull the power
-   lead.*
+**Must do:**
+1. **SERVO42C `En` = H (active high), plus a 10 kΩ pull-down from EN to GND.** MKS ships
+   EN active-low. On that default, a C6 that's off or booting leaves the motor *enabled*.
+   Never select `Hold`.
+2. **`Protect` = Enable.** Set **`Ma`** as low as still presses the pedal; start at 800 mA.
+3. **Supply:** your ALITOVE 12 V 5 A brick. The SERVO42C takes 7–28 V, so it runs slower at
+   12 V but has plenty of force. An inline 3 A fuse at the brick is strongly recommended.
+4. **No PLA.** The motor runs at 60–80 °C. Use PA6-CF, PETG and TPU as listed in §4.
+5. **Label:** *Piano pedal machine — keep feet and hands clear. To stop: unplug the
+   pedal's power brick.*
 
-The C6 firmware still has to provide the lift on comms loss (pedal up within 2 s of losing
-the tablet), a watchdog, and EN low at boot. That is the BLE node session, not this folder.
+The C6 firmware still has to lift the pedal within 2 s of losing the tablet, run a
+watchdog, and hold EN low at boot. That is the BLE node session's work.
 
-## 3. Parts to buy
+## 3. Parts: what you already have, and the two things you don't
 
-You already have the SERVO42C, 2× MGN12H on 150 mm rails, the 150 mm T8 set with KP08,
-the XIAO ESP32C6, the LM2596 modules and the 5.5 mm jacks.
+**Already in your orders:**
+- MKS SERVO42C
+- 150 mm T8 set: Tr8x8 screw, brass nut, 2× KP08, an **8×8** coupler. A printed 5→8 mm
+  sleeve adapts the coupler to the motor's 5 mm shaft.
+- uxcell MGN12 rail + MGN12H carriage
+- MakerHawk optical endstop with its 1 m XH2.54 cable
+- Seeed XIAO ESP32C6
+- LM2596S with voltmeter (Frienda 4-pack)
+- ALITOVE 12 V 5 A brick
+- XHF nylon cable glands (¼″ NPT)
+- WAGO 221 lever nuts
+- Heat-set inserts: Ktehloy M3 × 6 × 5 and M5 × 8 × 7, ruthex M4 × 8.1
+- Screws: Fgruh M3–M6 socket-head kit, M4×18 button heads, M3 nuts
 
-| Qty | Part | For |
+**Not in your orders:**
+- 6 × #8 × 1¼″ (32 mm) deck or wood screws, for Part A.
+- 1 × 10 kΩ resistor, for the EN pull-down.
+- Optional: an inline 3 A fuse.
+
+**Fasteners by job:**
+
+| Qty | Fastener | Job |
 |---|---|---|
-| 1 | Flexible coupler **5 × 8 mm**, D19 L25 | Motor to screw (your set's is listed as 8 × 8) |
-| 1 | Shaft collar, 8 mm bore, set-screw type, OD ≤ 16, width ≤ 9 | Push stop under the KP08 |
-| 1 | Optical endstop module, TCST2103 (3-pin) | Home sensor |
-| 28 / 4 / 1 | Heat-set inserts M3×5.7 (OD 4.6) / M4×8.1 (OD 6.3) / M5×9.5 (OD 7.1) | +3 M4 if a riser is needed |
-| 20 / 2 / 8 / 8 | M3 socket head ×8 / ×6 / ×10 / ×12 | See §6 |
-| 2 / 2 | M4×12 / M4×16, with washers (large ones for the M4×16) | KP08 / lip bracket (+3 M4×16 for a riser) |
-| 1 + 1 | M5×25 socket head + M5 nut | Down stop + jam nut |
-| 2 | Urethane bumper 8 × 2 mm (e.g. 3M Bumpon SJ5302) | Both stop faces |
-| — | 3M VHB 5952 (1.1 mm), 25 mm wide; IPA wipes | Rail face and underside |
-| — | 3 mm adhesive felt under the pad; 1 mm felt under the foot | Pedal finish, floor |
-| — | TPU 95A filament (a few grams) | Bellows |
-| 1 | UL-listed 24 V ≥ 2 A brick, 5.5 × 2.1 plug (e.g. Mean Well GST60A24-P1J) | Own always-on supply |
-| 1 + 1 | Inline 5×20 fuse holder + 2 A slow-blow fuse | Input |
-| 1 + 1 | P6KE30A TVS + 10 kΩ resistor | Input clamp; EN pull-down |
-| — | Floor cable cover for the DC lead | Trip hazard |
+| 6 | M3×8 | Rail to spine. Pull the end-hole orange plugs out first, or use the 4 middle holes. |
+| 4 + 4 | M3×12 | Carriage to arm; nut + bellows ring to arm (self-tapping into Ø2.6 pilots) |
+| 2 | M3×10 + washers | Pad to arm, through its ±12 mm slots |
+| 2 | M3×8 | Tail cap |
+| 4 | M3×8 | Motor to plate (no more than 4 mm into the motor) |
+| 2 | M4×12 | KP08 |
+| 2 + 2 + 2 | M3×10 | Shelf; endstop bracket; coupler shield |
+| 2 | M3×8 | Endstop board under its bracket |
+| 4 + 4 + 4 | M3×8, M3×8, M3×6 | Box to spine; lid; LM2596 standoffs |
+| 4 | M4×16 + washers | Part B to Part A. Use longer ones if you add spacers. |
+| 1 + 1 | M5×25 + M5 nut | Down stop + jam nut |
+| 1 + 1 | M3×8 + M3 nut | Collar set screw |
 
 ## 4. Printing
 
 Every STL is exported in its print orientation. Drop it on the bed as it is.
 
-| Part | Material | Size (mm) | Settings | Supports |
-|---|---|---|---|---|
-| `frame` | PA6-CF | 86 × 98 × **244 tall** | 0.2 mm, 5 walls, 40 % gyroid, 5 mm brim | Under the up-stop block only (a 12 mm flat overhang). Needs ≥ `printer_z` of Z. |
-| `pusher-arm` | PA6-CF | 83 × 65 × 68 | 0.2, 5 walls, 50 % | None |
-| `lip-bracket` | PA6-CF | 50 × 99 × 47 | 0.2, 5 walls, 40 % | None |
-| `bellows-shelf`, `endstop-bracket` | PA6-CF | small | 0.2, 100 % | None |
-| `electronics-box`, `-lid` | PETG | 86 × 87 × 40 | 0.2, 3 walls, 20 % | None |
-| `tail-cap`, `coupler-shield`, `driver-cap` | PETG (black looks right) | small | 0.2, 3 walls | None |
-| `screw-bellows` | **TPU 95A** | Ø22 × 34 | 0.2 mm, 2 walls (0.8 mm), no infill, 20 mm/s, no retraction | None (45° folds) |
-| `riser` (only when the build reports one) | PETG | 66 × 98 × the riser's height | 0.2, 4 walls, 20 % | None |
+| Part | Material | Notes |
+|---|---|---|
+| `frame` | PA6-CF | 110 × 104 × 214 mm, upright, motor lip on top. Brim. Support only under the up-stop block. |
+| `pusher-arm`, `pad` | PA6-CF | Flat bottoms down |
+| `piano-mount` | PA6-CF | 84 × 65 × 70 mm, on its front face. The tongue stands up. |
+| `bellows-shelf`, `endstop-bracket`, `shaft-collar`, `5-8-mm-shaft-sleeve` | PA6-CF | 100 % infill |
+| `electronics-box`, `-lid`, `coupler-shield`, `driver-cap`, `tail-cap`, `spacer-4-mm` | PETG (black) | Print the spacer as 2, 4 or 8 mm (scale Z) only if you need one |
+| `screw-bellows`, `pad-cushion`, `up-stop-bumper`, `down-stop-cap` | **TPU 95A** (gray) | 0.2 mm, 2 walls, 20 mm/s, no retraction |
 
 **PA6-CF:**
-- Dry it at 80 °C for 8–12 h before printing, and print from a dry box.
+- Dry it at 80 °C for 8–12 h before printing.
 - Use a hardened nozzle at 270–290 °C, a bed at 80–100 °C with glue, and an enclosure.
 
 ## 5. Tolerances (FDM, 0.4 nozzle)
 
-| Feature | Modelled | Fits |
-|---|---|---|
-| M3 / M4 / M5 heat-set hole | Ø4.0×6 / Ø5.6×8.5 / Ø6.4×10 | Inserts in §3 |
-| M3 / M4 / M5 clearance; M3 counterbore | Ø3.4 / Ø4.5 / Ø5.5; Ø6.2 | |
-| T8 nut bore / screw clearance in the arm | Ø10.5 / Ø9.6 | Nut 10.2 (hand press) / screw 8 |
-| Nut flange screws | Ø2.6 pilot × 10 | M3×12 through flange and bellows ring, self-tapping |
-| Motor boss pocket / shaft hole | Ø22.6 × 2.4 / Ø10 | 22 × 2 boss / 5 mm shaft |
-| Endstop slot vs blade | 3.1 vs 2.0 | 0.55 per side |
-| Bellows top ring in the shelf | Ø20.8 into Ø20.4 | 0.4 TPU press fit |
-| Driver cap on the motor body | 0.15 per side | Push fit; a dot of hot glue if loose |
-| Tail cap bore | Ø11 | 8 mm screw, no contact |
-| XIAO pocket / DC jack hole | 21.4 × 17.9 × 2.2 / Ø11.2 | Board 21 × 17.5 / check your jack |
-| Lip-bracket slots | Ø4.5, ±8 mm vertical | Height setting at install |
-| Running clearances | ≥ 1 mm | Arm to spine, wing to carriage, nut flange to endstop (2 mm at the up stop) |
-
-If your printer runs tight, change `INS_*` or `CLR_*` at the top of the script and rebuild.
+| Feature | Modelled |
+|---|---|
+| M3 insert (Ktehloy 5 × 6) | Ø4.3 × 6.5 |
+| M4 insert (ruthex 6.3 × 8.1) | Ø5.6 × 8.6 |
+| M5 insert (Ktehloy 7 × 8) | Ø6.4 × 8.5 |
+| Clearance M3 / M4 / M5 | Ø3.4 / 4.5 / 5.5 |
+| Counterbore M3 / M4 | Ø6.2 / 7.8 |
+| Deck screws | Ø4.6 clearance, 90° countersink Ø9.4 |
+| Nut pocket in the arm (flange Ø22 + bellows ring Ø22) | Ø22.5 × 5.0 deep |
+| T8 nut bore (below the pocket) / screw clearance | Ø10.5 / 9.6 |
+| Nut flange screws | Ø2.6 pilot, 10 deep from the pocket floor |
+| Bellows top ring in the shelf | Ø20.8 into 20.4 (TPU press fit) |
+| Driver cap on the motor | 0.15 per side (push fit) |
+| Motor pocket in the plate's lip (`motor_lip`, 8 deep) | 42.9 square with 4.5 chamfered corners, for the 42.3 front cap |
+| Coupler shield channel | Ø25 round the Ø19 coupler |
+| 5→8 sleeve | OD 7.9 in the 8 mm bore, ID 5.15 with a key for the shaft's flat |
+| Endstop slot vs blade | 6.3 vs 2.0 |
+| Cable openings | Every guide and pass-through is ≥ 10 × 8 mm, so an XH 3- or 6-pin plug goes through it |
+| Part B slots | ±12 mm vertical |
+| Pad slots | ±12 mm along the pedal |
 
 ## 6. Assembly
 
-Set inserts with a soldering iron: about 280 °C in PA6-CF, about 240 °C in PETG.
-- **Frame:**
-  - M3: 6 rail, 2 shelf, 2 endstop bracket, 2 coupler shield (plate underside),
-    4 electronics box, 2 spare
-  - M4: 2 KP08, 2 lip bracket
-  - M5: 1 down stop
-- **Arm:** M3: 2 underneath, for the tail cap.
-- **Endstop bracket:** M3: 2 underneath.
-- **Box:** M3: 4 lid, 2 LM2596.
+Set the inserts first: about 280 °C in PA6-CF, about 240 °C in PETG.
+
+| Part | Inserts |
+|---|---|
+| Frame | 18 M3, 2 M4 (KP08), 1 M5 (down stop) |
+| Arm | 2 M3 (tail cap) |
+| Pad | 2 M3 |
+| Endstop bracket | 2 M3 |
+| Box | 8 M3 (lid and LM2596) |
+| Part A | 4 M4 |
 
 **Order of assembly:**
-1. Bolt the **rail** to the spine with M3×8 ×6. Leave the carriage's plastic retainer in
-   until the carriage is on the rail.
-2. Press the **T8 nut** into the arm from the top. Lay the bellows' bottom ring on the
-   flange and fix both with M3×12 ×4. Bolt the **arm** to the carriage with M3×12 ×4,
-   through the counterbores on its left face.
-3. Fit the **bellows shelf**, with the bellows' top ring facing down, using M3×10 ×2. Fit
-   the **KP08** loosely with M4×12 ×2.
-4. Feed the **lead screw** down from the top:
-   1. Through the motor plate's Ø10 hole, then the KP08.
-   2. Slip the **8 mm collar** onto it in the gap above the shelf.
-   3. Through the shelf and the bellows, then turn it into the nut.
-   4. Squeeze the bellows and press its top ring up into the shelf's recess.
-5. Screw the **tail cap** under the arm (M3×8 ×2).
-6. Fit the **coupler** to the screw top. Lower the **motor** onto the plate and fix it from
-   below with M3×8 ×4. Tighten the coupler's screw on the shaft's flat.
-7. **Align:**
-   1. Turn the screw by hand to run the arm full stroke both ways.
-   2. With the arm in mid-stroke, tighten the KP08 and nut screws.
-   3. Push the collar up against the KP08 inner ring and lock it.
-   4. Lock the KP08's set screws.
-   5. Lube with dry PTFE.
-   6. Unpowered, push the arm up and down by hand. It should take a steady few kilograms
-      (about 25–40 N) with no tight spots. Binding here is what would stop the pedal coming
-      up with power off.
-8. Screw the **coupler shield** up into the plate (M3×10 ×2).
-9. Fit the **endstop bracket** (M3×10 ×2) and hang the sensor under it (M3×10 ×2), arms
-   down. The blade must pass through the slot without touching.
-10. **Stops:** stick the up-stop bumper under the up-stop block. Thread the M5×25 into the
-    down-stop block with its jam nut, bumper on its head. Set it in §8.
-11. **Electronics:**
-    1. LM2596 on its standoffs (M3×6 ×2).
-    2. XIAO in its cradle, USB-C to the lid. A dab of hot glue holds it.
-    3. Jack in the lid.
-    4. Box to the spine (M3×8 ×4); lid on (M3×8 ×4).
-12. Set the SERVO42C menu (§2: `En` = H, `Protect`, `Ma`). **Then** push the **driver cap**
-    on; it covers the buttons.
-13. Stick the felt under the pad and under the foot.
-14. **Riser builds only:** bolt the frame's foot to the riser (M4×16 ×3) before step 11.
+1. Bolt the rail to the spine. Slide the carriage on, keeping its plastic retainer in until
+   it's on the rail.
+2. Drop the nut into the pocket in the arm's top, body down, so the flange sits on the
+   pocket floor. Lay the bellows' bottom ring on the flange; its top is now flush with the
+   arm. Screw ring and flange down with four M3×12 (7 mm into the pilots). Bolt the arm to
+   the carriage.
+3. Fit the shelf, the KP08 (loosely), the printed collar on the screw above the shelf, and
+   the screw:
+   1. Feed it down through the plate's Ø10 hole, the KP08, the collar and the shelf.
+   2. Turn it into the nut.
+   3. Press the bellows' top ring into the shelf.
+4. Screw the tail cap under the arm.
+5. Push the 5→8 sleeve onto the motor shaft, key on the flat. Fit the coupler. Lower the
+   motor into the pocket in the plate's lip, so its front cap sits sunk in it, with the
+   6-pin connector toward the electronics box. Screw it from below and tighten the coupler.
+6. **Align:**
+   1. Run the arm through its full stroke by hand.
+   2. Tighten the KP08 and nut screws at mid-stroke.
+   3. Lock the collar up against the KP08's inner ring.
+   4. Lube with dry PTFE.
+   5. Unpowered, the arm must move with a steady few-kilogram push and no tight spots.
+7. Slide the coupler shield on sideways from the pedal side, channel toward the spine, and screw it up
+   into the plate with two M3×10 through its deep counterbores (a long 2.5 mm hex key
+   reaches). Take it off again whenever you need the coupler or motor screws. Fit the
+   endstop bracket, then the sensor (blade through
+   the slot, not touching). Fit both stop bumpers and the M5 down stop with its TPU cap.
+8. **Electronics:**
+   1. LM2596 on its standoffs, display facing the lid's window.
+   2. XIAO in its cradle, USB-C to the lid.
+   3. The gland in the box floor.
+   4. Route the endstop cable through the spine's pass-through straight into the box, and
+      the motor cable down through the ring into the box's top slot.
+   5. Box onto the spine, then the lid.
+9. Set the SERVO42C menu (§2). **Then** push the driver cap on.
+10. Glue the TPU cushion under the pad, and bolt the pad on.
 
 ## 7. Wiring
 
-**Power:**
-1. Brick → jack (lid) → 2 A slow-blow fuse → P6KE30A across + and −.
-2. From there to the SERVO42C's V+ and GND, and to the LM2596's input.
+1. Cut the plug off the 12 V brick. Take its cable in through the gland and onto a WAGO 221.
+2. Feed the SERVO42C's V+/GND and the LM2596's input from that WAGO.
+3. Set the LM2596 to **5.0 V**; its own display shows it. Seal the pot, then feed the
+   XIAO's 5V and GND.
+4. **Motor:** XIAO → SERVO42C EN / STP / DIR (or UART), with **10 kΩ from EN to GND**.
+5. **Endstop:** XH cable → VCC 3.3 V, GND, SIG to a GPIO.
+6. Choose the pins in the firmware session. Avoid C6 GPIO 4, 5, 8, 9 and 15.
 
-**5 V supply:** set the LM2596 to **5.0 V with a meter before connecting the XIAO**, then
-seal the pot. Its output goes to the XIAO's 5V and GND.
+## 8. Installing at the piano
 
-**Motor control:**
-- XIAO → SERVO42C EN / STP / DIR (wire Com per the manual for your variant), or UART to its
-  4-pin header. Fit both.
-- **10 kΩ from EN to GND.**
-
-**Endstop:** module to 3.3 V (or 5 V with a 10 k / 20 k divider on its output), S to a GPIO,
-G to GND.
-
-**Pins:** choose them in the firmware session. Avoid C6 GPIO 4, 5, 8, 9 and 15.
-
-## 8. Installing at the piano, and setting the stops
-
-1. Enter your measurements (§1), rebuild, and reprint what changed (usually the arm and lip
-   bracket, sometimes the frame or a riser).
-2. Clean the rail face and its underside with IPA where the lip bracket goes.
-3. Stand the unit to the right of the sustain pedal, with the pad over the press point and
-   the arm at home.
-4. Bolt the lip bracket loosely to the spine's back edge (M4×16 with large washers). Put
-   VHB on its tongue's top and on the back of its plate.
-5. Slide the bracket up until the tongue meets the rail's underside. Press hard for 30 s and
-   tighten both bolts.
-6. Leave it **24 h before running**.
-7. **Home and check the gap:**
-   1. Power up. It homes to the endstop.
-   2. A 3 mm card should just slide between the felt and the pedal.
-8. **Set the down stop:**
+1. Enter the measurements (§1), rebuild, and reprint what changed.
+2. **Part A:** hold it under the pedal rail, to the right of the sustain pedal, with its
+   left edge 56 mm right of the pedal's centre at the placeholder sizes (the model shows the
+   exact place). Drill 3 mm pilots. Drive 4 deck screws up into the underside and 2 into the
+   face.
+3. **Part B:** hang it on Part A with 4 × M4×16 and washers through the slots.
+   1. Home it: power up and let it find the endstop.
+   2. Slide Part B until a 3 mm card just passes between the cushion and the pedal.
+   3. Tighten the four bolts.
+   4. Add spacer plates if it needs to stand further from the rail.
+4. **Pad:** slide it along the pedal in its slots to the press point, then tighten.
+5. **Down stop:**
    1. Jog down until the dampers fully clear the strings.
-   2. Wind the M5 up until its bumper meets the arm's wing at that point plus 1 mm.
+   2. Set the M5 cap to touch the arm's wing there, plus 1 mm.
    3. Lock the jam nut.
-   4. Check that the pedal is **not** bottomed out there.
-9. Run the DC lead under a floor cable cover. Fix the label.
+   4. Check that the pedal itself is not bottomed out.
+6. Secure the power lead, and fix the label.
 
 ## 9. Tests (pass = all of these)
 
-1. **Power-off return.** With the actuator holding the pedal fully down, pull the DC plug.
-   The dampers must be back on the strings within 1 s, 10 tries out of 10.
-2. **Back-drive margin.** Measure the pedal's return force near the top of its travel
-   (kitchen scale). Then, motor unpowered, push the arm up from full-down with a luggage
-   scale.
-   - The return force must be **≥ 1.5×** the push force.
-   - If it isn't, re-align and lube, or press closer to the rail (`press_y`), or fit the
-     return spring.
-3. **Stops.** Drive into each hard stop at full current for 2 s. Nothing cracks or moves,
-   and `Protect` releases.
-4. **Bellows.** Run 50 full strokes. Nothing binds, and the bellows never rubs the turning
-   screw hard enough to slow it.
-5. **Boot.** Power-cycle and reset the C6 repeatedly. The pad never moves down on its own.
-6. **Heat.** 10 × 30 s holds. The motor case stays under 60 °C, and nothing near it softens.
-7. **Link loss** (once the firmware exists). Drop the tablet's Bluetooth mid-hold. The pedal
+1. **Power-off return:** at full press, unplug the brick. The dampers are back on the
+   strings within 1 s, 10 out of 10 times.
+2. **Back-drive margin:** the pedal's return force near the top of its travel is ≥ 1.5×
+   the force to push the unpowered arm up (luggage scale). If not: re-align, lube, press
+   closer to the rail, or fit the return spring.
+3. **Stops:** drive into each stop at full current for 2 s. Nothing cracks or moves, and
+   `Protect` releases.
+4. **Bellows:** 50 full strokes. No binding, and the bellows never drags on the turning
+   screw.
+5. **Boot:** power-cycle and reset the C6 repeatedly. The pad never moves down on its own.
+6. **Heat:** 10 × 30 s holds. The motor case stays under 60 °C.
+7. **Link loss** (once the firmware exists): drop the tablet's Bluetooth mid-hold. The pedal
    is up within 2 s.
-8. **Homing.** Home 20 times. The home position repeats within 0.1 mm.
+8. **Homing:** 20 times, repeating within 0.1 mm.
 
 ## 10. Open items
 
 - **Every piano-side number is a placeholder** until §1 is measured.
-- **The four checks under §1:** the rail is part of the case, the left pedal's height, the
-  coupler bore, and the T8 is 4-start.
-- The frame needs ≥ `printer_z` (250 mm) of Z height. Lower `printer_z` for a smaller
-  printer and the riser takes the rest.
-- **Follow-up (its own session, already started):**
-  - the C6 BLE node firmware;
-  - the app sending CC64 and the stop sequence over that link;
-  - updating `docs/PEDAL_NODE_PCB.md` (BLE, own always-on supply, no RJ45/XT60);
-  - deciding what replaces the PCA9685 hobby-servo code in `src/pedal.cpp`.
+- Check the left pedal's height (it looked lower in the scan), and that the T8 is 4-start
+  (8 mm per turn).
+- Renders for this note are still to come. Fusion had another design in front when this
+  version was built.
+- **Follow-up (its own session):** the C6 BLE firmware, the app link, `PEDAL_NODE_PCB.md`,
+  and what replaces the hobby-servo code in `src/pedal.cpp`.
 
 *Player Piano — © 2026 Steven Jin. Licensed under the MIT License.*

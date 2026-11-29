@@ -6,29 +6,34 @@
 #  notice MUST be preserved in all copies or substantial portions of the work.
 #  Authorship provenance (Ed25519 fingerprint): eab16a502f679465  - see PROVENANCE.md
 # ============================================================================
-# Sustain-pedal actuator — Fusion build script.
+# Sustain-pedal actuator — Fusion build script (CAD v3).
 #
-# Builds the whole actuator (printed parts, bought parts as reference bodies, the
-# levelled piano scan, and a hidden print layout for the STLs) in the active Fusion
-# design from the user parameters below. Run it from Fusion (Utilities > Scripts and
-# Add-Ins > + > this file) or through the Fusion MCP. Re-running deletes what it made
-# and builds it again: change a value in Modify > Change Parameters, re-run, export.
+# Builds the whole actuator in the active Fusion design from the user parameters:
+#   Part A  "Piano mount"  screwed with countersunk deck screws up into the pedal rail's
+#           underside and into its face; carries four M4 heat-set inserts.
+#   Part B  "Actuator"     hangs from Part A on M4 bolts through vertical slots (+-12 mm)
+#           — nothing touches the floor, so the floor height doesn't matter.
+# plus every bought part modelled from its listing (SERVO42C, Tr8x8 lead screw with a
+# real 4-start thread, MGN12 rail and MGN12H carriage, KP08, coupler, MakerHawk optical
+# endstop, XIAO ESP32C6, LM2596 with voltmeter), the heat-set inserts (gold), and two
+# Fusion joints: the carriage slides through its stroke, the actuator slides on the mount.
+#
+# Run it from Fusion (Utilities > Scripts and Add-Ins) or the Fusion MCP. Re-running
+# deletes what it made and builds it again: change a value in Modify > Change
+# Parameters, re-run, export().
 #
 # Frame: X = the player's right, Y = into the piano (Y = 0 is the front face of the
-# rail the pedals come through), Z = up from the floor, millimetres. The sustain
-# pedal's press point is X = 0.
+# pedal rail), Z = up from the floor, mm. The sustain pedal's press point is X = 0.
 #
-# The mechanism is left open on purpose (Steven, 2026-11-28); only what spins or can
-# be fiddled with is covered: a TPU bellows over the lead screw, a cap on the screw's
-# tail, a shield round the coupler, and a slip-on cap over the driver's buttons.
-#
-# Safety rules this geometry carries (hardware/pedal/BUILD.md, docs/PEDAL_NODE_PCB.md):
+# Safety rules this geometry carries (hardware/pedal/BUILD.md):
 #  - the pad only rests on the pedal: nothing hooks it, so it can push but never hold;
 #  - at home the pad is pad_gap above the pedal, so the idle unit loads nothing;
 #  - both hard stops are frame-to-arm, inside the actuator; the down stop is set to
 #    full damper lift + over_travel, short of the pedal's own bottom-out;
-#  - the lead screw (Tr8x8, 4-start) is back-drivable; its push goes nut -> screw ->
-#    8 mm collar -> KP08 bearing -> frame, never into the motor's bearings.
+#  - the Tr8x8 screw is back-drivable; its push goes nut -> screw -> collar -> KP08
+#    bearing -> frame, never into the motor's bearings;
+#  - the pedal pushes the actuator up into Part A, and Part A up into the piano:
+#    the deck screws only carry the unit's weight.
 
 import math
 import os
@@ -36,50 +41,57 @@ import tempfile
 import adsk.core
 import adsk.fusion
 
-# --------------------------------------------------------------------------------
-# Parameters: (name, default, unit, comment). Lengths in mm. Each becomes a Fusion
-# user parameter; an existing parameter's value wins over the default here.
-# --------------------------------------------------------------------------------
 PARAMS = [
-    # Piano interface — MEASURE THESE at the school piano. Placeholders come from the
-    # Polycam scan at an assumed scale of 0.4 (the scan's true scale is 0.4-0.7).
+    # Piano interface — MEASURE at the school piano (placeholders: scan at scale 0.4)
     ("pedal_top",    95.0, "mm", "MEASURE: top of the sustain pedal at the press point, pedal up"),
     ("pedal_travel", 20.0, "mm", "MEASURE: press-point travel from pedal up to full damper lift"),
-    ("press_y",     -55.0, "mm", "Press point, mm in front of the pedal rail (negative; -31 to -66)"),
+    ("press_y",     -55.0, "mm", "Press point, mm in front of the pedal rail (negative)"),
     ("pedal_w",      34.0, "mm", "MEASURE: pedal width at the press point"),
-    ("lip_z",        66.0, "mm", "MEASURE: bottom edge of the rail the pedals come through"),
-    ("lip_depth",    35.0, "mm", "How far the hold-down tongue reaches under the rail"),
+    ("lip_z",        66.0, "mm", "MEASURE: underside of the pedal rail above the floor"),
+    ("rail_face_h",  55.0, "mm", "MEASURE: height of the pedal rail's front face (min 40)"),
+    ("mount_depth",  60.0, "mm", "How far Part A reaches under the rail (check the rail is that deep)"),
     # Actuator choices
     ("pad_gap",       3.0, "mm", "Pad clearance above the pedal at home (zero force idle)"),
     ("over_travel",   1.0, "mm", "Down stop sits this far past full damper lift"),
     ("up_margin",     2.5, "mm", "Home (endstop) to the hard up stop"),
-    ("felt",          3.0, "mm", "Adhesive felt under the pad"),
+    ("cushion",       3.0, "mm", "TPU cushion under the pad"),
+    ("pad_t",         8.0, "mm", "Pad block thickness"),
     ("pad_x",        44.0, "mm", "Pad width across the pedal (grows to pedal_w + 10)"),
     ("pad_y",        30.0, "mm", "Pad depth along the pedal"),
     ("arm_h",        18.0, "mm", "Arm thickness"),
     ("spine_x",      62.0, "mm", "X of the rail-mounting face (grows with pedal_w)"),
-    ("rail_y",      -40.0, "mm", "Y of the rail centreline"),
-    ("vhb",           1.1, "mm", "VHB tape thickness (3M 5952)"),
-    ("printer_z",   250.0, "mm", "Printer build height; a taller frame gets a riser"),
+    ("spacer",        0.0, "mm", "Spacer plates between Part B and Part A (0/2/4/8)"),
+    ("motor_lip",     8.0, "mm", "Lip round the stepper's base; its front cap sits sunk in it (0 = flat)"),
+    ("printer_z",   250.0, "mm", "Printer build height"),
     ("scan_scale",    0.4, "",   "Scan scale = true pedal-tip height / 237"),
     ("scan_x_shift",  9.0, "mm", "Scan shift so the sustain pedal sits on X = 0"),
 ]
 
-# Fit and fastener constants (FDM, 0.4 mm nozzle; see BUILD.md "Tolerances").
-INS_M3 = (4.0, 6.0)      # heat-set insert M3 x 5.7 (OD 4.6): hole dia, depth
-INS_M4 = (5.6, 8.5)      # heat-set insert M4 x 8.1 (OD 6.3)
-INS_M5 = (6.4, 10.0)     # heat-set insert M5 x 9.5 (OD 7.1)
-CLR_M3, CLR_M4, CLR_M5 = 3.4, 4.5, 5.5
-CB_M3 = 6.2              # counterbore for an M3 socket head (5.5)
+# Heat-set inserts Steven owns: (hole dia, hole depth, insert OD, insert length)
+INS = {
+    "M3": (4.3, 6.5, 5.0, 6.0),     # Ktehloy M3 x 6 x 5
+    "M4": (5.6, 8.6, 6.3, 8.1),     # ruthex RX-M4x8.1
+    "M5": (6.4, 8.5, 7.0, 8.0),     # Ktehloy M5 x 8 x 7
+}
+CLR = {"M3": 3.4, "M4": 4.5, "M5": 5.5}
+CB_M3, CB_M4 = 6.2, 7.8           # socket-head counterbores
+DECK = (4.6, 9.4)                 # #8 deck screw: clearance, countersink head dia (90 deg)
 
 SCAN_OBJ = os.path.expanduser("~/Downloads/Steinway Paddle/Steinway Paddle.obj")
-MM = 0.1                 # Fusion internal units are cm
+MM = 0.1
 ASM_NAME = "Sustain pedal actuator"
+ACT_NAME = "Actuator (Part B)"
+MOV_NAME = "Moving carriage"
+MOUNT_NAME = "Piano mount (Part A, print PA6-CF)"
 PRINT_NAME = "Print layout (STL)"
 SCAN_NAME = "Piano scan (reference)"
+SCRATCH_NAME = "scratch (frame rounds)"
+
+CF, PG, TPU, GOLD = "Plastic - Matte (Black)", "Plastic - Matte (Gray)", "Plastic - Matte (Gray)", "Brass - Polished"
 
 app = adsk.core.Application.get()
 tbm = adsk.fusion.TemporaryBRepManager.get()
+_INSERTS = {"static": [], "moving": [], "mount": []}
 
 
 # ------------------------------- geometry helpers --------------------------------
@@ -101,8 +113,11 @@ def box(x0, x1, y0, y1, z0, z1):
 def cyl(p0, p1, d):
     return tbm.createCylinderOrCone(P(*p0), d / 2 * MM, P(*p1), d / 2 * MM)
 
-def cone(x, y, z0, d0, z1, d1):
-    return tbm.createCylinderOrCone(P(x, y, z0), d0 / 2 * MM, P(x, y, z1), d1 / 2 * MM)
+def cone(p0, d0, p1, d1):
+    return tbm.createCylinderOrCone(P(*p0), d0 / 2 * MM, P(*p1), d1 / 2 * MM)
+
+def sph(x, y, z, d):
+    return tbm.createSphere(P(x, y, z), d / 2 * MM)
 
 def cylz(x, y, z0, z1, d):  return cyl((x, y, z0), (x, y, z1), d)
 def cylx(y, z, x0, x1, d):  return cyl((x0, y, z), (x1, y, z), d)
@@ -119,34 +134,86 @@ def D(a, *bs):
     return a
 
 def halfspace(point, normal, size=4000.0):
-    """A huge box filling the side of the plane through `point` that `normal` points to."""
     n = Vec(*normal); n.normalize()
     u = Vec(1, 0, 0) if abs(n.x) < 0.9 else Vec(0, 1, 0)
-    u = u.crossProduct(n); u.normalize()        # u ⟂ n
-    w = n.crossProduct(u)                       # u × w = n
+    u = u.crossProduct(n); u.normalize()
+    w = n.crossProduct(u)
     c = P(point[0] + n.x * size / 2, point[1] + n.y * size / 2, point[2] + n.z * size / 2)
     obb = adsk.core.OrientedBoundingBox3D.create(c, u, w, size * MM, size * MM, size * MM)
     return tbm.createBox(obb)
 
 def wedge_xz(xa, za, xb, zb, y0, y1):
-    """Right triangle in XZ (thickness along Y): right angle at (xa, za), legs to xb and zb."""
+    """Right triangle in XZ (thickness along Y): right angle at (xa, za)."""
     body = box(xa, xb, y0, y1, za, zb)
-    nx, nz = (zb - za), (xb - xa)               # normal to the hypotenuse
-    if nx * (xa - xb) > 0:                      # make it point away from (xa, za)
+    nx, nz = (zb - za), (xb - xa)
+    if nx * (xa - xb) > 0:
         nx, nz = -nx, -nz
     return D(body, halfspace((xb, 0, za), (nx, 0, nz)))
 
+def wedge_xy(xa, ya, xb, yb, z0, z1):
+    """Right triangle in XY (thickness along Z): right angle at (xa, ya)."""
+    body = box(xa, xb, ya, yb, z0, z1)
+    nx, ny = (yb - ya), (xb - xa)
+    if nx * (xa - xb) > 0:
+        nx, ny = -nx, -ny
+    return D(body, halfspace((xb, ya, 0), (nx, ny, 0)))
+
 def rbox_z(x0, x1, y0, y1, z0, z1, r):
-    """Box with its four vertical edges rounded to radius r."""
+    """Box with its four vertical edges rounded."""
     b = U(box(x0 + r, x1 - r, y0, y1, z0, z1), box(x0, x1, y0 + r, y1 - r, z0, z1))
     for (x, y) in ((x0 + r, y0 + r), (x1 - r, y0 + r), (x0 + r, y1 - r), (x1 - r, y1 - r)):
         U(b, cylz(x, y, z0, z1, 2 * r))
     return b
 
-def slot_y(x, zc, half, y0, y1, d):
-    """Slot through Y, elongated along Z by +-half."""
-    return U(box(x - d / 2, x + d / 2, y0, y1, zc - half, zc + half),
-             cyly(x, zc - half, y0, y1, d), cyly(x, zc + half, y0, y1, d))
+def rbox_x(x0, x1, y0, y1, z0, z1, r):
+    """Box with its four edges parallel to X rounded."""
+    b = U(box(x0, x1, y0 + r, y1 - r, z0, z1), box(x0, x1, y0, y1, z0 + r, z1 - r))
+    for (y, z) in ((y0 + r, z0 + r), (y1 - r, z0 + r), (y0 + r, z1 - r), (y1 - r, z1 - r)):
+        U(b, cylx(y, z, x0, x1, 2 * r))
+    return b
+
+def rbox_y(x0, x1, y0, y1, z0, z1, r):
+    """Box with its four edges parallel to Y rounded."""
+    b = U(box(x0 + r, x1 - r, y0, y1, z0, z1), box(x0, x1, y0, y1, z0 + r, z1 - r))
+    for (x, z) in ((x0 + r, z0 + r), (x1 - r, z0 + r), (x0 + r, z1 - r), (x1 - r, z1 - r)):
+        U(b, cyly(x, z, y0, y1, 2 * r))
+    return b
+
+def rbox(x0, x1, y0, y1, z0, z1, r):
+    """Box with every edge and corner rounded to r (no hard angles)."""
+    b = U(box(x0 + r, x1 - r, y0 + r, y1 - r, z0, z1),
+          box(x0 + r, x1 - r, y0, y1, z0 + r, z1 - r),
+          box(x0, x1, y0 + r, y1 - r, z0 + r, z1 - r))
+    xs, ys, zs = (x0 + r, x1 - r), (y0 + r, y1 - r), (z0 + r, z1 - r)
+    for y in ys:
+        for z in zs:
+            U(b, cylx(y, z, xs[0], xs[1], 2 * r))
+    for x in xs:
+        for z in zs:
+            U(b, cyly(x, z, ys[0], ys[1], 2 * r))
+    for x in xs:
+        for y in ys:
+            U(b, cylz(x, y, zs[0], zs[1], 2 * r))
+    for x in xs:
+        for y in ys:
+            for z in zs:
+                U(b, sph(x, y, z, 2 * r))
+    return b
+
+def slot(axis, c, half, along, thru0, thru1, d):
+    """Slot through `axis` ('x' or 'y'), elongated along `along` ('z' or 'y') by +-half.
+    c = centre (x, y, z)."""
+    x, y, z = c
+    if axis == "y" and along == "z":
+        return U(box(x - d / 2, x + d / 2, thru0, thru1, z - half, z + half),
+                 cyly(x, z - half, thru0, thru1, d), cyly(x, z + half, thru0, thru1, d))
+    if axis == "z" and along == "y":
+        return U(box(x - d / 2, x + d / 2, y - half, y + half, thru0, thru1),
+                 cylz(x, y - half, thru0, thru1, d), cylz(x, y + half, thru0, thru1, d))
+    if axis == "z" and along == "x":
+        return U(box(x - half, x + half, y - d / 2, y + d / 2, thru0, thru1),
+                 cylz(x - half, y, thru0, thru1, d), cylz(x + half, y, thru0, thru1, d))
+    raise ValueError("slot axis")
 
 def moved(body, dx=0.0, dy=0.0, dz=0.0):
     b = tbm.copy(body)
@@ -154,6 +221,18 @@ def moved(body, dx=0.0, dy=0.0, dz=0.0):
     m.translation = Vec(dx * MM, dy * MM, dz * MM)
     tbm.transform(b, m)
     return b
+
+def insert(body, p, direction, size, group):
+    """Cut a heat-set insert hole at entry point p going along `direction` (unit axis
+    tuple) into `body`, and record a gold insert body in `group`."""
+    hd, depth, od, ln = INS[size]
+    dx, dy, dz = direction
+    a = (p[0] - dx * 0.1, p[1] - dy * 0.1, p[2] - dz * 0.1)
+    b = (p[0] + dx * depth, p[1] + dy * depth, p[2] + dz * depth)
+    D(body, cyl(a, b, hd))
+    i0 = (p[0] + dx * 0.2, p[1] + dy * 0.2, p[2] + dz * 0.2)
+    i1 = (p[0] + dx * (0.2 + ln), p[1] + dy * (0.2 + ln), p[2] + dz * (0.2 + ln))
+    _INSERTS[group].append(D(cyl(i0, i1, od), cyl(i0, i1, CLR[size] - 0.4)))
 
 
 # ------------------------------- parameters --------------------------------------
@@ -170,45 +249,51 @@ def read_params(design):
 
 
 def layout(p):
-    """Every derived position, from the parameters. Returns a dict (mm)."""
     L = dict(p)
-    L["T"] = 12.0                                    # spine thickness
+    L["T"] = 12.0
+    L["mt"] = 10.0                                    # Part A face-plate thickness
     L["pad_x"] = max(p["pad_x"], p["pedal_w"] + 10.0)
-    # the arm's adapter (its -X face is S - 29) must clear the pedal by 4 mm
-    S = max(p["spine_x"], p["pedal_w"] / 2 + 33.0); L["S"] = S
-    Yr = p["rail_y"]; L["Yr"] = Yr
-    Ys = Yr - 27.5; L["Ys"] = Ys                     # screw sits in front of the carriage
-    Xs = S - 15.0; L["Xs"] = Xs                      # KP08 shaft height off its base = 15
-    L["arm_bot"] = p["pedal_top"] + p["pad_gap"] + p["felt"]
+    # the arm's adapter (-X face at S - 29) clears the pedal and the pad
+    S = max(p["spine_x"], p["pedal_w"] / 2 + 33.0, L["pad_x"] / 2 + 31.0); L["S"] = S
+    # Part B's flange (6 mm) bolts to Part A's front face, through any spacers
+    L["fl_y1"] = -L["mt"] - p["spacer"]
+    L["fl_y0"] = L["fl_y1"] - 6.0
+    L["sp_back"] = L["fl_y0"]
+    Yr = L["sp_back"] - 28.0; L["Yr"] = Yr
+    Ys = Yr - 27.5; L["Ys"] = Ys
+    Xs = S - 15.0; L["Xs"] = Xs
+    L["felt_bot"] = p["pedal_top"] + p["pad_gap"]
+    L["pad_bot"] = L["felt_bot"] + p["cushion"]
+    L["arm_bot"] = L["pad_bot"] + p["pad_t"]
     L["arm_top"] = L["arm_bot"] + p["arm_h"]
-    # carriage bolts sit 10 mm either side of its centre; their counterbores (r 3.1)
-    # stay clear above the arm so a hex key reaches them
     L["zc0"] = L["arm_top"] + 15.0
     L["car_z0"], L["car_z1"] = L["zc0"] - 22.75, L["zc0"] + 22.75
     L["ad_bot"], L["ad_top"] = L["arm_bot"], L["zc0"] + 23.0
     L["stroke"] = p["pad_gap"] + p["pedal_travel"] + p["over_travel"]
     L["up_stop"] = L["ad_top"] + p["up_margin"]
     L["down_stop"] = L["ad_bot"] - L["stroke"]
-    # stops and the arm's wing sit beside the carriage on its +Y side
     L["st_y0"], L["st_y1"] = Yr + 14.0, Yr + 24.5
     L["wing_y0"], L["wing_y1"] = Yr + 14.5, Yr + 23.5
-    L["ds_head_top"] = L["down_stop"] - 2.0          # 2 mm urethane bumper on top
+    L["ds_head_top"] = L["down_stop"] - 4.0           # 4 mm TPU cap on the M5 head
     L["ds_block_top"] = L["ds_head_top"] - 5.0 - 4.0 - 2.0
-    # endstop: TCST2103 hung arms-down over the wing, its length along X; a 2 mm blade
-    # (thin in X) on the wing enters the slot at home
+    # MakerHawk optical endstop, hung PCB-up / sensor-down over the wing
     L["blade_y"] = Yr + 19.0
     L["sens_x"] = S - 26.0
     L["flag_top"] = L["ad_top"] + 12.0
     L["axis"] = L["flag_top"] - 1.5
-    L["sens_tip"] = L["axis"] - 2.6
-    L["sens_top"] = L["sens_tip"] + 10.8
-    L["eb_z0"] = L["sens_top"] + 1.6                 # endstop bracket underside
+    L["sens_tip"] = L["axis"] - 3.0
+    L["pcb_bot"] = L["sens_tip"] + 11.0
+    L["eb_z0"] = L["pcb_bot"] + 1.6
     L["eb_z1"] = L["eb_z0"] + 8.0
-    # TPU bellows from the nut flange to the shelf: 14 mm when the arm is at the up stop
-    L["bel_min"] = 14.0
-    L["shelf_z0"] = L["ad_top"] + 3.5 + p["up_margin"] + L["bel_min"]
+    L["pt_z0"] = L["eb_z1"] + 14.0                    # cable pass-through in the spine
+    L["pt_z1"] = L["pt_z0"] + 10.0
+    L["pt_y0"], L["pt_y1"] = Yr + 6.0, Yr + 26.0
+    # bellows, shelf, printed collar, KP08, coupler, motor plate. The nut flange and
+    # the bellows' bottom ring sit in a 5 mm pocket, flush with the arm's top.
+    L["nut_pocket"] = 5.0                              # flange 3.5 + bellows ring 1.5
+    L["bel_z0"] = L["ad_top"] - 1.5                    # bellows ring, on the flange
+    L["shelf_z0"] = L["ad_top"] + p["up_margin"] + 14.0
     L["shelf_z1"] = L["shelf_z0"] + 4.0
-    # 8 mm collar under the KP08 bearing (it carries the push into the bearing)
     L["col_z0"] = L["shelf_z1"] + 1.0
     L["col_z1"] = L["col_z0"] + 9.0
     L["kp_z"] = L["col_z1"] + 7.25
@@ -216,374 +301,553 @@ def layout(p):
     L["cp_z1"] = L["cp_z0"] + 25.0
     L["mp_z0"] = L["cp_z1"] + 2.5
     L["mp_z1"] = L["mp_z0"] + 8.0
-    L["mot_z1"] = L["mp_z1"] + 53.0
+    L["mot_z1"] = L["mp_z1"] + 52.6
     L["scr_top"] = L["mp_z1"] - 23.0 - 0.5
     L["scr_bot"] = L["scr_top"] - 150.0
-    L["rail_z1"] = L["kp_z"] - 7.5                   # rail top 1 mm under the KP08 base
+    L["rail_z1"] = L["kp_z"] - 7.5
     L["rail_z0"] = L["rail_z1"] - 150.0
     L["sp_front"] = Ys - 42.5
-    L["sp_back"] = Yr + 28.0
-    # a frame taller than the printer stands on a separate riser
-    L["rz"] = max(0.0, L["mp_z1"] - p["printer_z"])
+    # Part A (mount) and the flange slots
+    lz = p["lip_z"]
+    L["m_x0"], L["m_x1"] = S - 6.0, S + 78.0
+    L["ins_x"] = [S + 26.0, S + 60.0]
+    # inserts (and so the flange) use the rail's lower 60 mm; Part A may be taller
+    ih = min(p["rail_face_h"], 60.0)
+    L["ins_z"] = [lz + 16.0, lz + ih - 16.0]
+    L["fl_z0"], L["fl_z1"] = lz - 4.0, lz + ih + 4.0
+    # frame bottom
+    L["z_fb"] = min(L["rail_z0"], L["ds_block_top"] - 18.0, L["fl_z0"]) - 3.0
+    # electronics box: pass-through in its upper back, above the flange
+    L["box_z1"] = max(L["pt_z1"] + 14.0, L["fl_z1"] + 8.0 + 86.0)
+    L["box_z0"] = L["box_z1"] - 86.0
+    L["box_y"] = (L["sp_front"] + 5.0, L["sp_back"] - 6.0)
+    L["ebox"] = (S + L["T"] + 1.0, S + L["T"] + 41.0)
     return L
 
 
 def place(L):
-    """Positions several parts share (filled after layout)."""
-    S, T, Yr, Ys, Xs, rz = L["S"], L["T"], L["Yr"], L["Ys"], L["Xs"], L["rz"]
-    yb0, yb1 = L["sp_front"] + 5, L["sp_back"] - 6
-    L["box_y"] = (yb0, yb1)
-    L["box_z"] = (rz + 14.0, rz + 100.0)
-    L["box_mounts"] = [(yb0 + 15, rz + 30.0), (yb0 + 15, rz + 85.0),
-                       (yb1 - 15, rz + 30.0), (yb1 - 15, rz + 85.0)]
-    L["lm_c"] = ((yb0 + yb1) / 2 - 8, rz + 42.0)
-    L["lm_holes"] = [(L["lm_c"][0] - 15, L["lm_c"][1] + 7.5), (L["lm_c"][0] + 15, L["lm_c"][1] - 7.5)]
-    L["xiao_y"], L["xiao_z"] = yb1 - 16.0, rz + 30.0
-    L["jack_y"], L["jack_z"] = yb0 + 18.0, rz + 64.0
-    L["ebox"] = (S + T + 1, S + T + 41)
-    lb = max(L["lip_z"] + 30.0, rz + 20.0)
-    L["lip_bolts_z"] = [lb, lb + 40.0]
-    L["lip_top"] = lb + 60.0
+    S, T, Yr, Ys, Xs = L["S"], L["T"], L["Yr"], L["Ys"], L["Xs"]
+    y0, y1 = L["box_y"]
+    z0, z1 = L["box_z0"], L["box_z1"]
+    # clear of the endstop pass-through, which sits in the box's upper back corner
+    L["box_mounts"] = [(y0 + 15, z0 + 20), (y0 + 15, z1 - 20), (y1 - 15, z0 + 20), (y1 - 15, z1 - 34)]
+    L["lm_c"] = ((y0 + y1) / 2, (z0 + z1) / 2 + 10.0)            # LM2596 module centre (Y, Z)
+    L["lm_holes"] = [(L["lm_c"][0] + sy * 30.15, L["lm_c"][1] + sz * 15.15)
+                     for sy in (-1, 1) for sz in (-1, 1)]
+    L["xiao_y"], L["xiao_z"] = y1 - 20.0, z0 + 13.0
+    L["gland"] = (L["ebox"][1] - 13.0, y0 + 24.0)                 # (X, Y) on the box floor
     L["shelf_bolts"] = [(Ys - 8.0, L["shelf_z0"] + 9.0), (Ys + 8.0, L["shelf_z0"] + 9.0)]
     L["eb_bolts"] = [(L["blade_y"] - 5.0, L["eb_z1"] + 6.0), (L["blade_y"] + 5.0, L["eb_z1"] + 6.0)]
-    L["cs_posts"] = [(Xs - 20.0, Ys - 20.5), (Xs - 20.0, Ys + 20.5)]   # coupler shield screws
+    L["cs_posts"] = [(Xs - 20.0, Ys - 20.5), (Xs - 20.0, Ys + 20.5)]
     L["tail_ins"] = [(Xs - 10.0, Ys), (Xs + 10.0, Ys)]
-    L["riser_bolts"] = [(S - 14.0, L["sp_front"] + 30.0), (S - 14.0, L["sp_back"] - 20.0),
-                        (S + 30.0, (L["sp_front"] + L["sp_back"]) / 2)]
+    L["pad_ins"] = [(-(L["pad_x"] / 2 - 8.0), L["press_y"]), ((L["pad_x"] / 2 - 8.0), L["press_y"])]
 
 
 def check_layout(L):
-    problems = []
-    lowest_car = L["car_z0"] - L["stroke"]
-    if lowest_car < L["rail_z0"] + 2:
-        problems.append("carriage runs off the rail bottom (%.1f < %.1f)" % (lowest_car, L["rail_z0"]))
-    if L["car_z1"] + L["up_margin"] > L["rail_z1"] - 2:
-        problems.append("carriage runs off the rail top")
-    if L["scr_bot"] > L["ad_top"] - L["stroke"] - 11.5 - 5:
-        problems.append("lead screw too short for the stroke")
-    if L["ds_block_top"] - 18 < L["rz"] + 10:
-        problems.append("down-stop block hits the foot: pedal too low for this layout")
-    py0, py1 = L["press_y"] - L["pad_y"] / 2, L["press_y"] + L["pad_y"] / 2
+    pr = []
+    if L["car_z0"] - L["stroke"] < L["rail_z0"] + 2:
+        pr.append("carriage runs off the rail bottom")
+    if L["scr_bot"] > L["ad_top"] - L["nut_pocket"] - L["stroke"] - 11.5 - 5:
+        pr.append("lead screw too short for the stroke")
+    py0, py1 = L["press_y"] - L["pad_y"] / 2 - 12, L["press_y"] + L["pad_y"] / 2 + 12
     if py0 < L["Ys"] - 14 or py1 > L["wing_y1"]:
-        problems.append("press_y outside the arm's reach (%.0f..%.0f); move rail_y" %
-                        (L["Ys"] - 14 + L["pad_y"] / 2, L["wing_y1"] - L["pad_y"] / 2))
-    if L["sp_back"] > -8:
-        problems.append("frame too close to the piano (sp_back %.1f)" % L["sp_back"])
-    if L["mp_z1"] - L["rz"] > L["printer_z"]:
-        problems.append("frame taller than the printer")
-    return problems
+        pr.append("press_y +-12 outside the arm's reach (%.0f..%.0f)" % (L["Ys"] - 14, L["wing_y1"]))
+    if L["z_fb"] < 8:
+        pr.append("frame bottom %.0f mm off the floor: too low" % L["z_fb"])
+    if L["mp_z1"] + L["motor_lip"] - L["z_fb"] > L["printer_z"]:
+        pr.append("frame taller than the printer (%.0f mm)" % (L["mp_z1"] + L["motor_lip"] - L["z_fb"]))
+    if not 0 <= L["motor_lip"] <= 30:
+        pr.append("motor_lip outside 0..30 mm (the stator starts 8 mm up; 30 leaves the back cap in air)")
+    if L["box_z1"] > L["mp_z0"] - 8:
+        pr.append("electronics box reaches the motor plate")
+    if L["rail_face_h"] < 40:
+        pr.append("rail_face_h under 40 mm: Part A's inserts won't fit")
+    return pr
 
 
-# ------------------------------- the parts ---------------------------------------
+# ------------------------------- printed parts -----------------------------------
 def frame_body(L):
-    """Spine, foot, motor plate, stops: one PA6-CF print, upright as assembled."""
-    S, T, Yr, Ys, Xs, rz = L["S"], L["T"], L["Yr"], L["Ys"], L["Xs"], L["rz"]
-    fr, bk = L["sp_front"], L["sp_back"]
+    """Part B's frame: spine, flange to Part A, motor plate, stops. PA6-CF, upright."""
+    S, T, Yr, Ys, Xs = L["S"], L["T"], L["Yr"], L["Ys"], L["Xs"]
+    fr, bk, zb = L["sp_front"], L["sp_back"], L["z_fb"]
     mp0, mp1 = L["mp_z0"], L["mp_z1"]
-    f = box(S, S + T, fr, bk, rz, mp0)                                   # spine
-    foot = box(S - 22, S + 44, fr, bk, rz, rz + 8)                       # foot, corners
-    for (pt, n) in (((S - 22, fr + 6, 0), (-1, -1, 0)), ((S - 22, bk - 6, 0), (-1, 1, 0)),
-                    ((S + 44, fr + 6, 0), (1, -1, 0)), ((S + 44, bk - 6, 0), (1, 1, 0))):
-        D(foot, halfspace(pt, n))                                        # chamfered (looks)
+    spine = box(S, S + T, fr, bk, zb, mp0)
+    for (pt, n) in (((S, fr + 3, 0), (-1, -1, 0)), ((S + T, fr + 3, 0), (1, -1, 0))):
+        D(spine, halfspace(pt, n))                         # chamfered front edge
+    f = spine
+    foot = box(S, S + 34, fr, bk, zb, zb + 5)              # print-stability foot (not on the floor)
+    for (pt, n) in (((S + 34, fr + 8, 0), (1, -1, 0)), ((S + 34, bk - 8, 0), (1, 1, 0))):
+        D(foot, halfspace(pt, n))
     U(f, foot)
-    for y0 in (fr, bk - 4):                                              # back ribs
-        U(f, wedge_xz(S + T, rz + 8, S + 44, rz + 110, y0, y0 + 4))
-    U(f, box(Xs - 27, S + T, Ys - 31.5, Ys + 31.5, mp0, mp1))            # motor plate
-    for y0 in (Ys - 31.5, Ys + 28.5):                                    # plate webs
+    # flange to Part A, rounded ends, with a fillet block into the spine
+    fl = rbox_y(S, S + 68, L["fl_y0"], L["fl_y1"], L["fl_z0"], L["fl_z1"], 6.0)
+    U(f, fl, wedge_xy(S + T, bk, S + T + 8, bk - 8, L["fl_z0"], L["fl_z1"]))
+    for x in L["ins_x"]:
+        zc = (L["ins_z"][0] + L["ins_z"][1]) / 2
+        half = (L["ins_z"][1] - L["ins_z"][0]) / 2 + 12.0
+        D(f, slot("y", (x, 0, zc), half, "z", L["fl_y0"] - 1, L["fl_y1"] + 1, CLR["M4"]))
+    lip = L["motor_lip"]
+    mp = box(Xs - 27, S + T, Ys - 31.5, Ys + 31.5, mp0, mp1 + lip)
+    for (pt, n) in (((Xs - 27, Ys - 31.5 + 6, 0), (-1, -1, 0)), ((Xs - 27, Ys + 31.5 - 6, 0), (-1, 1, 0))):
+        D(mp, halfspace(pt, n))
+    if lip > 0:
+        # pocket for the motor's front cap: 42.3 square with 4.5 corner chamfers, +0.3 a side
+        h, c = 21.45, 42.3 - 4.5 + 0.3 * math.sqrt(2) - 21.45
+        pocket = box(Xs - h, Xs + h, Ys - h, Ys + h, mp1, mp1 + lip + 1)
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                D(pocket, halfspace((Xs + sx * h, Ys + sy * c, 0), (sx, sy, 0)))
+        D(mp, pocket)
+    U(f, mp)
+    for y0 in (Ys - 31.5, Ys + 28.5):
         U(f, wedge_xz(S, mp0, Xs - 27, mp0 - 30, y0, y0 + 3))
-    # up stop: its underside is the stop face (2 mm urethane bumper under it)
     U(f, box(S - 12, S, L["st_y0"], L["st_y1"], L["up_stop"] + 2, L["up_stop"] + 14))
-    # down-stop block: M5 screw + jam nut + bumper on top; 45 deg underside
     dt = L["ds_block_top"]
     ds = box(S - 12, S, L["st_y0"], L["st_y1"], dt - 18, dt)
     D(ds, halfspace((S, 0, dt - 18), (-1, 0, -1)))
     U(f, ds)
-    # --- holes ---
-    for k in range(6):                                                   # rail inserts
-        z = L["rail_z0"] + 12.5 + 25 * k
-        D(f, cylx(Yr, z, S - 0.1, S + INS_M3[1], INS_M3[0]))
-    for y in (Ys - 21, Ys + 21):                                         # KP08 inserts M4
-        D(f, cylx(y, L["kp_z"], S - 0.1, S + INS_M4[1], INS_M4[0]))
-    for (y, z) in L["shelf_bolts"] + L["eb_bolts"]:                      # shelf, endstop
-        D(f, cylx(y, z, S - 0.1, S + INS_M3[1], INS_M3[0]))
-    # motor plate: boss pocket, shaft hole, 4 counterbored M3 from below
-    D(f, cylz(Xs, Ys, mp1 - 2.4, mp1 + 1, 22.0 + 2 * 0.3))
+    # cable guide ring for the motor cable, between the box and the plate
+    if mp0 - L["box_z1"] >= 8:
+        zr = min(L["box_z1"] + 3, mp0 - 6)              # hangs under the plate if it must
+        ring = D(rbox_z(S + T - 0.5, S + T + 14, Ys - 11, Ys + 11, zr, zr + 6, 3),
+                 rbox_z(S + T + 2, S + T + 12, Ys - 9, Ys + 9, zr - 1, zr + 7, 2))
+        U(f, ring)
+    # --- holes and inserts ---
+    for k in range(6):
+        insert(f, (S, Yr, L["rail_z0"] + 12.5 + 25 * k), (1, 0, 0), "M3", "static")
+    for y in (Ys - 21, Ys + 21):
+        insert(f, (S, y, L["kp_z"]), (1, 0, 0), "M4", "static")
+    for (y, z) in L["shelf_bolts"] + L["eb_bolts"]:
+        insert(f, (S, y, z), (1, 0, 0), "M3", "static")
+    D(f, cylz(Xs, Ys, mp1 - 2.4, mp1 + 1, 22.6))
     D(f, cylz(Xs, Ys, mp0 - 1, mp1 + 1, 10.0))
     for dx in (-15.5, 15.5):
         for dy in (-15.5, 15.5):
-            D(f, cylz(Xs + dx, Ys + dy, mp0 - 1, mp1 + 1, CLR_M3))
+            D(f, cylz(Xs + dx, Ys + dy, mp0 - 1, mp1 + 1, CLR["M3"]))
             D(f, cylz(Xs + dx, Ys + dy, mp0 - 1, mp0 + 3.5, CB_M3))
-    for (x, y) in L["cs_posts"]:                                         # coupler shield
-        D(f, cylz(x, y, mp0 - 0.1, mp0 + INS_M3[1], INS_M3[0]))
-    D(f, cylz(S - 6, (L["st_y0"] + L["st_y1"]) / 2, dt - INS_M5[1], dt + 1, INS_M5[0]))
-    for (y, z) in L["box_mounts"]:                                       # electronics box
-        D(f, cylx(y, z, S + T - INS_M3[1], S + T + 0.1, INS_M3[0]))
-    for z in L["lip_bolts_z"]:                                           # lip bracket M4
-        D(f, cyly(S + T / 2, z, bk - INS_M4[1], bk + 0.1, INS_M4[0]))
-    if rz > 0:                                                           # riser bolts
-        for (x, y) in L["riser_bolts"]:
-            D(f, cylz(x, y, rz - 1, rz + 9, CLR_M4))
-    # spare: two M3 inserts near the spine's front edge for an optional return-spring
-    # bracket (BUILD.md §9 test 2)
-    for y in (fr + 6.0, fr + 14.0):
-        D(f, cylx(y, L["shelf_z0"] - 5.0, S - 0.1, S + INS_M3[1], INS_M3[0]))
+    for (x, y) in L["cs_posts"]:
+        insert(f, (x, y, mp0), (0, 0, 1), "M3", "static")
+    insert(f, (S - 6, (L["st_y0"] + L["st_y1"]) / 2, dt), (0, 0, -1), "M5", "static")
+    for (y, z) in L["box_mounts"]:
+        insert(f, (S + T, y, z), (-1, 0, 0), "M3", "static")
+    for y in (fr + 6.0, fr + 14.0):                        # spare: return-spring bracket
+        insert(f, (S, y, L["shelf_z0"] - 5.0), (1, 0, 0), "M3", "static")
+    # endstop cable pass-through, sized for an XH plug
+    D(f, rbox_x(S - 1, S + T + 1, L["pt_y0"], L["pt_y1"], L["pt_z0"], L["pt_z1"], 4.0))
     return f
 
 
-def riser_body(L):
-    """Hollow PETG block under the frame when a tall pedal makes the frame too tall."""
-    S, rz = L["S"], L["rz"]
-    fr, bk = L["sp_front"], L["sp_back"]
-    r = D(box(S - 22, S + 44, fr, bk, 0, rz), box(S - 17, S + 39, fr + 5, bk - 5, -1, rz - 6))
-    for (x, y) in L["riser_bolts"]:
-        U(r, cylz(x, y, 0, rz, 12.0))
-        D(r, cylz(x, y, rz - INS_M4[1], rz + 1, INS_M4[0]))
-    return r
+def mount_body(L):
+    """Part A: L-bracket screwed to the pedal rail (deck screws up into its underside and
+    into its face), four M4 inserts for Part B. PA6-CF, printed on its front face."""
+    mt, lz = L["mt"], L["lip_z"]
+    x0, x1 = L["m_x0"], L["m_x1"]
+    top = lz + L["rail_face_h"]
+    plate = rbox(x0, x1, -mt, 2.0, lz - 10, top, 3.0)
+    tongue = rbox(x0, x1, -mt, L["mount_depth"], lz - 10, lz + 2.0, 3.0)
+    m = U(plate, tongue)
+    D(m, box(x0 - 1, x1 + 1, 0, L["mount_depth"] + 5, lz, top + 5))   # flat against the rail
+    D(m, box(x0 - 1, x1 + 1, -0.01, 3.0, lz - 3.0, lz + 0.01))        # relief for the rail's edge
+    # deck screws: four up into the underside, two into the face (countersunk)
+    for x in (x0 + 12, x1 - 12):
+        for y in (18.0, L["mount_depth"] - 12):
+            D(m, cylz(x, y, lz - 11, lz + 1, DECK[0]))
+            D(m, cone((x, y, lz - 10.01), DECK[1], (x, y, lz - 10 + (DECK[1] - DECK[0]) / 2), DECK[0]))
+    xm = L["S"] + 43.0
+    for z in (lz + 14.0, top - 14.0):
+        D(m, cyly(xm, z, -mt - 1, 1, DECK[0]))
+        D(m, cone((xm, -mt - 0.01, z), DECK[1], (xm, -mt + (DECK[1] - DECK[0]) / 2, z), DECK[0]))
+    for x in L["ins_x"]:
+        for z in L["ins_z"]:
+            insert(m, (x, -mt, z), (0, 1, 0), "M4", "mount")
+    return m
+
+
+def spacer_body(L):
+    """One 4 mm spacer plate (print 0-3 of them, 2/4/8 mm) to set Part B's distance."""
+    x0, x1 = L["S"] + 14, L["S"] + 68
+    s = rbox_y(x0, x1, -20, -16, L["fl_z0"], L["fl_z1"], 5.0)
+    for x in L["ins_x"]:
+        zc = (L["ins_z"][0] + L["ins_z"][1]) / 2
+        half = (L["ins_z"][1] - L["ins_z"][0]) / 2 + 12.0
+        D(s, slot("y", (x, 0, zc), half, "z", -21, -15, CLR["M4"]))
+    return s
 
 
 def arm_body(L):
-    """Pusher arm: carriage adapter + nut boss + arm + pad + stop wing + endstop blade.
-    One PA6-CF print, upright as assembled (its bottom face is flat)."""
+    """Pusher arm: carriage adapter + nut boss + arm + stop wing + endstop blade. The
+    pad bolts under its tip through +-12 mm slots. PA6-CF, upright (flat bottom)."""
     S, Yr, Ys, Xs = L["S"], L["Yr"], L["Ys"], L["Xs"]
     z0, z1 = L["ad_bot"], L["ad_top"]
-    ax0 = Xs - 14                                       # adapter -X face
-    a = box(ax0, S - 13, Ys - 14, L["wing_y1"], z0, z1)                 # over the carriage
-    U(a, box(S - 13, S - 1, Ys - 14, Yr - 14.5, z0, z1))                 # nut boss beside it
-    U(a, box(S - 13, S - 1, L["wing_y0"], L["wing_y1"], z0, z1))         # stop wing
-    # arm + pad, with chamfered top edges and a rounded-off tip
+    ax0 = Xs - 14
+    a = box(ax0, S - 13, Ys - 14, L["wing_y1"], z0, z1)
+    U(a, box(S - 13, S - 1, Ys - 14, Yr - 14.5, z0, z1))
+    U(a, box(S - 13, S - 1, L["wing_y0"], L["wing_y1"], z0, z1))
     px0 = -L["pad_x"] / 2
-    py0, py1 = L["press_y"] - L["pad_y"] / 2, L["press_y"] + L["pad_y"] / 2
+    ay0, ay1 = L["press_y"] - L["pad_y"] / 2 - 12, L["press_y"] + L["pad_y"] / 2 + 12
     at = L["arm_top"]
-    arm = box(px0, ax0 + 0.01, py0, py1, z0, at)
-    D(arm, halfspace((0, py0, at - 3), (0, -1, 1)), halfspace((0, py1, at - 3), (0, 1, 1)),
+    arm = box(px0, ax0 + 0.01, ay0, ay1, z0, at)
+    D(arm, halfspace((0, ay0, at - 3), (0, -1, 1)), halfspace((0, ay1, at - 3), (0, 1, 1)),
            halfspace((px0, 0, at - 4), (-1, 0, 1)),
-           halfspace((px0, py0 + 5, 0), (-1, -1, 0)), halfspace((px0, py1 - 5, 0), (-1, 1, 0)))
+           halfspace((px0, ay0 + 6, 0), (-1, -1, 0)), halfspace((px0, ay1 - 6, 0), (-1, 1, 0)))
+    for (x, y) in L["pad_ins"]:                             # pad slots, counterbored from the top
+        D(arm, slot("z", (x, y, 0), 12.0, "y", z0 - 1, at + 1, CLR["M3"]))
+        D(arm, slot("z", (x, y, 0), 12.0, "y", z0 + 5, at + 1, CB_M3 + 0.4))
     U(a, arm)
-    # endstop blade: 2 mm thick in X, on the wing, rising into the sensor's slot
     U(a, box(L["sens_x"] - 1.0, L["sens_x"] + 1.0, L["wing_y0"] + 0.5, L["wing_y1"] - 0.5,
              z1 - 0.01, L["flag_top"]))
-    # --- holes ---
-    D(a, cylz(Xs, Ys, z0 - 1, z1 + 1, 9.6))                              # screw clearance
-    D(a, cylz(Xs, Ys, z1 - 12.0, z1 + 1, 10.2 + 2 * 0.15))               # nut body
-    for k in range(4):                                                   # nut screws, self-tap
+    # nut pocket: the brass flange and the bellows' bottom ring sit flush with the top
+    pk = z1 - L["nut_pocket"]
+    D(a, cylz(Xs, Ys, z0 - 1, z1 + 1, 9.6))
+    D(a, cylz(Xs, Ys, pk, z1 + 1, 22.5))
+    D(a, cylz(Xs, Ys, pk - 12.0, pk + 0.1, 10.5))
+    for k in range(4):
         ang = math.radians(45 + 90 * k)
-        D(a, cylz(Xs + 8 * math.cos(ang), Ys + 8 * math.sin(ang), z1 - 10, z1 + 1, 2.6))
-    for dy in (-10, 10):                                                 # carriage bolts
+        D(a, cylz(Xs + 8 * math.cos(ang), Ys + 8 * math.sin(ang), pk - 10, pk + 0.1, 2.6))
+    for dy in (-10, 10):
         for dz in (-10, 10):
-            D(a, cylx(Yr + dy, L["zc0"] + dz, ax0 - 1, S - 12.9, CLR_M3))
+            D(a, cylx(Yr + dy, L["zc0"] + dz, ax0 - 1, S - 12.9, CLR["M3"]))
             D(a, cylx(Yr + dy, L["zc0"] + dz, ax0 - 1, ax0 + 7.0, CB_M3))
-    for (x, y) in L["tail_ins"]:                                         # tail cap inserts
-        D(a, cylz(x, y, z0 - 0.1, z0 + INS_M3[1], INS_M3[0]))
+    for (x, y) in L["tail_ins"]:
+        insert(a, (x, y, z0), (0, 0, 1), "M3", "moving")
     return a
 
 
+def pad_body(L):
+    """The pad block, bolted under the arm tip through its slots. PA6-CF."""
+    hx, hy = L["pad_x"] / 2, L["pad_y"] / 2
+    p = rbox(-hx, hx, L["press_y"] - hy, L["press_y"] + hy, L["pad_bot"], L["arm_bot"], 3.0)
+    for (x, y) in L["pad_ins"]:
+        insert(p, (x, y, L["arm_bot"]), (0, 0, -1), "M3", "moving")
+    return p
+
+
+def cushion_body(L):
+    """TPU cushion glued under the pad (the only thing that touches the pedal)."""
+    hx, hy = L["pad_x"] / 2 - 2, L["pad_y"] / 2 - 2
+    return rbox(-hx, hx, L["press_y"] - hy, L["press_y"] + hy, L["felt_bot"], L["pad_bot"], 1.2)
+
+
 def shelf_body(L):
-    """L-bracket under the KP08: holds the bellows' top ring. PA6-CF, printed on its back."""
     S, Ys, Xs = L["S"], L["Ys"], L["Xs"]
     z0, z1 = L["shelf_z0"], L["shelf_z1"]
-    b = U(box(S - 4, S, Ys - 14, Ys + 14, z0, z0 + 13),                  # tab on the spine
-          box(Xs - 14, S - 4, Ys - 14, Ys + 14, z0, z1))                 # shelf
+    b = U(rbox_x(S - 4, S, Ys - 14, Ys + 14, z0, z0 + 13, 3.0),
+          rbox_z(Xs - 14, S - 3.9, Ys - 14, Ys + 14, z0, z1, 4.0))
     D(b, cylz(Xs, Ys, z0 - 1, z1 + 1, 12.0))
-    D(b, cylz(Xs, Ys, z0 - 1, z0 + 2.5, 20.4))                           # bellows top ring
+    D(b, cylz(Xs, Ys, z0 - 1, z0 + 2.5, 20.4))
     for (y, z) in L["shelf_bolts"]:
-        D(b, cylx(y, z, S - 5, S + 1, CLR_M3))
+        D(b, cylx(y, z, S - 5, S + 1, CLR["M3"]))
     return b
 
 
 def endstop_bracket_body(L):
-    """L-bracket the TCST2103 hangs under. PA6-CF, printed on its back."""
+    """L-bracket the MakerHawk endstop hangs under, with a cable guide on top. PA6-CF."""
     S, by = L["S"], L["blade_y"]
     z0, z1 = L["eb_z0"], L["eb_z1"]
-    b = U(box(S - 4, S, by - 9, by + 9, z0, z1 + 12),
-          box(L["sens_x"] - 17.5, S - 4, by - 9, by + 9, z0, z1))
-    for dx in (-9.5, 9.5):
-        D(b, cylz(L["sens_x"] + dx, by, z0 - 0.1, z0 + INS_M3[1], INS_M3[0]))
+    xe = L["sens_x"] + 14.25                       # PCB end nearest the spine
+    b = U(rbox_x(S - 4, S, by - 9, by + 9, z0, z1 + 12, 3.0),
+          rbox_z(xe - 37.0, S - 3.9, by - 9, by + 9, z0, z1, 4.0))
+    gx = xe - 10.0                                  # cable guide ring on top, plug-sized
+    U(b, D(rbox_x(gx - 3, gx + 3, by - 8, by + 8, z1 - 0.1, z1 + 12, 3.0),
+           rbox_x(gx - 4, gx + 4, by - 5, by + 5, z1 + 1.5, z1 + 10, 1.5)))
+    for u in (3.5, 31.5):                           # PCB holes, 28 apart
+        insert(b, (xe - u, by, z0), (0, 0, 1), "M3", "static")
     for (y, z) in L["eb_bolts"]:
-        D(b, cylx(y, z, S - 5, S + 1, CLR_M3))
+        D(b, cylx(y, z, S - 5, S + 1, CLR["M3"]))
     return b
 
 
 def bellows_body(L, length, z0, n=6):
-    """TPU bellows round the lead screw. Bottom ring (clamped under the nut screws),
-    n folds, top ring (pressed into the shelf). Overall `length` from z0."""
+    """TPU bellows round the lead screw: ring under the nut screws, n folds, top ring
+    pressed into the shelf. Gray TPU 95A."""
     x, y = L["Xs"], L["Ys"]
-    rb, rt = 1.5, 2.5                         # ring heights
+    rb, rt = 1.5, 2.5
     zz0, zz1 = z0 + rb, z0 + length - rt
     pitch = (zz1 - zz0) / n
-    w = 1.1                                   # radial offset ~0.8 mm normal wall at 45°
+    w = 1.1
     outer = U(cylz(x, y, z0, zz0 + 0.01, 22.0), cylz(x, y, zz1 - 0.01, z0 + length, 20.8))
     inner = U(cylz(x, y, z0 - 1, zz0 + 0.02, 9.0), cylz(x, y, zz1 - 0.02, z0 + length + 1, 10.0))
     for i in range(n):
         za, zm, zb = zz0 + i * pitch, zz0 + (i + 0.5) * pitch, zz0 + (i + 1) * pitch
-        U(outer, cone(x, y, za, 15.0, zm, 20.0), cone(x, y, zm, 20.0, zb, 15.0))
-        U(inner, cone(x, y, za - 0.01, 15.0 - 2 * w, zm, 20.0 - 2 * w),
-                 cone(x, y, zm, 20.0 - 2 * w, zb + 0.01, 15.0 - 2 * w))
+        U(outer, cone((x, y, za), 15.0, (x, y, zm), 20.0), cone((x, y, zm), 20.0, (x, y, zb), 15.0))
+        U(inner, cone((x, y, za - 0.01), 15.0 - 2 * w, (x, y, zm), 20.0 - 2 * w),
+                 cone((x, y, zm), 20.0 - 2 * w, (x, y, zb + 0.01), 15.0 - 2 * w))
     D(outer, inner)
-    for k in range(4):                        # holes for the nut's flange screws
+    for k in range(4):
         ang = math.radians(45 + 90 * k)
-        D(outer, cylz(x + 8 * math.cos(ang), y + 8 * math.sin(ang), z0 - 1, zz0 + 0.5, CLR_M3))
+        D(outer, cylz(x + 8 * math.cos(ang), y + 8 * math.sin(ang), z0 - 1, zz0 + 0.5, CLR["M3"]))
     return outer
 
 
 def tail_cap_body(L):
-    """Cup round the lead screw's tail, screwed under the arm; it moves with the arm."""
     Xs, Ys, z0 = L["Xs"], L["Ys"], L["ad_bot"]
     depth = (z0 - L["scr_bot"]) + 3.0
-    c = U(rbox_z(Xs - 14, Xs + 14, Ys - 7, Ys + 7, z0 - 3, z0, 3.0),
-          cylz(Xs, Ys, z0 - 3 - depth - 2, z0 - 2.9, 16.0))
+    c = U(rbox(Xs - 14, Xs + 14, Ys - 7, Ys + 7, z0 - 3, z0, 1.2),
+          cylz(Xs, Ys, z0 - 3 - depth - 2, z0 - 2.9, 16.0), sph(Xs, Ys, z0 - 3 - depth - 2, 16.0))
     D(c, cylz(Xs, Ys, z0 - 3 - depth, z0 + 1, 11.0))
     for (x, y) in L["tail_ins"]:
-        D(c, cylz(x, y, z0 - 4, z0 + 1, CLR_M3))
+        D(c, cylz(x, y, z0 - 4, z0 + 1, CLR["M3"]))
     return c
 
 
 def coupler_shield_body(L):
-    """Clear-of-everything shield round the coupler: a C open toward the spine,
-    screwed up into the motor plate. PETG."""
+    """Solid block round the coupler, hung under the motor plate. A Ø25 channel (3 mm
+    round the Ø19 coupler) runs through it and opens toward the spine, so it slides on
+    sideways once the coupler is in. PETG; the slicer's infill keeps it light."""
     S, Ys, Xs = L["S"], L["Ys"], L["Xs"]
     z0, z1 = L["kp_z"] + 8.0, L["mp_z0"]
-    w = 2.0
-    y0, y1 = Ys - 25.0, Ys + 25.0                   # inside the plate webs (Ys -+ 28.5)
+    y0, y1 = Ys - 25.0, Ys + 25.0
     x0 = Xs - 25.0
-    c = D(rbox_z(x0, S - 1, y0, y1, z0, z1, 6.0), rbox_z(x0 + w, S + 5, y0 + w, y1 - w, z0 - 1, z1 + 1, 4.0))
-    for (x, y) in L["cs_posts"]:                    # ears, screwed up into the plate
-        U(c, cylz(x, y, z1 - 6, z1, 8.0))
-        D(c, cylz(x, y, z1 - 7, z1 + 1, CLR_M3))
+    c = rbox_z(x0, S - 1, y0, y1, z0, z1, 6.0)
+    D(c, cylz(Xs, Ys, z0 - 1, z1 + 1, 25.0), box(Xs, S + 5, Ys - 12.5, Ys + 12.5, z0 - 1, z1 + 1))
+    for (x, y) in L["cs_posts"]:                    # M3x10 up into the plate's inserts
+        D(c, cylz(x, y, z0 - 1, z1 + 1, CLR["M3"]))
+        D(c, cylz(x, y, z0 - 1, z1 - 6.0, CB_M3))
     return c
 
 
 def driver_cap_body(L):
-    """Slip-on cap over the SERVO42C's driver (OLED and menu buttons). PETG."""
     Xs, Ys, z1 = L["Xs"], L["Ys"], L["mot_z1"]
-    a = 42.3 / 2 + 0.15                               # snug push fit on the motor body
+    a = 42.3 / 2 + 0.15
     w = 2.0
-    c = D(rbox_z(Xs - a - w, Xs + a + w, Ys - a - w, Ys + a + w, z1 - 24, z1 + w, 4.0),
+    c = D(rbox(Xs - a - w, Xs + a + w, Ys - a - w, Ys + a + w, z1 - 24, z1 + w, 2.0),
           rbox_z(Xs - a, Xs + a, Ys - a, Ys + a, z1 - 25, z1, 2.0))
-    # opening for the 6-pin power/control connector and its cable (+X side)
     D(c, box(Xs + a - 1, Xs + a + w + 1, Ys - 10, Ys + 10, z1 - 25, z1 - 1))
-    D(c, halfspace((Xs, Ys - a - w, z1 + w - 2.5), (0, -1, 1)),
-         halfspace((Xs, Ys + a + w, z1 + w - 2.5), (0, 1, 1)),
-         halfspace((Xs - a - w, Ys, z1 + w - 2.5), (-1, 0, 1)),
-         halfspace((Xs + a + w, Ys, z1 + w - 2.5), (1, 0, 1)))
     return c
 
 
-def lip_bracket_body(L):
-    """L-bracket: plate stuck to the pedal rail's face, tongue pressed up under it.
-    PA6-CF, printed lying on its spine-side face."""
-    S, T, bk, v = L["S"], L["T"], L["sp_back"], L["vhb"]
-    x0, x1 = S - 6, S + 44
-    zt = L["lip_z"] - v                      # tongue top
-    b = box(x0, x1, bk, -v, zt - 8, L["lip_top"])                       # plate
-    U(b, box(x0, x1, bk, L["lip_depth"], zt - 8, zt))                    # tongue
-    for z in L["lip_bolts_z"]:
-        D(b, slot_y(S + T / 2, z, 8.0, bk - 1, -v + 1, CLR_M4))
-    return b
+def collar_body(L):
+    """Printed 8 mm thrust collar under the KP08 (M3 nut trap + M3x8 set screw)."""
+    Xs, Ys = L["Xs"], L["Ys"]
+    z0, z1 = L["col_z0"], L["col_z1"]
+    c = D(cylz(Xs, Ys, z0, z1, 16.0), cylz(Xs, Ys, z0 - 1, z1 + 1, 8.2))
+    zm = (z0 + z1) / 2
+    D(c, cylx(Ys, zm, Xs - 9, Xs - 3.9, 3.4), box(Xs - 7.2, Xs - 4.6, Ys - 3.2, Ys + 3.2, zm - 3.2, z1 + 1))
+    return c
+
+
+def sleeve_body(L):
+    """Printed 5 -> 8 mm sleeve so the set's 8x8 coupler fits the SERVO42C's 5 mm shaft."""
+    Xs, Ys = L["Xs"], L["Ys"]
+    z1 = L["cp_z1"] - 0.5
+    z0 = z1 - 12.0
+    s = D(cylz(Xs, Ys, z0, z1, 7.9), cylz(Xs, Ys, z0 - 1, z1 + 1, 5.15))
+    U(s, box(Xs - 2.6, Xs + 2.6, Ys + 2.0, Ys + 2.6, z0, z1))     # D-flat key
+    D(s, box(Xs - 0.4, Xs + 0.4, Ys - 5, Ys - 1, z0 - 1, z1 + 1))  # slit so it clamps
+    return s
+
+
+def bumper_bodies(L):
+    S = L["S"]
+    ys = (L["st_y0"] + L["st_y1"]) / 2
+    up = cylz(S - 6, ys, L["up_stop"], L["up_stop"] + 2, 8.0)
+    dn = D(cylz(S - 6, ys, L["ds_head_top"] - 4.5, L["down_stop"], 11.0),
+           cylz(S - 6, ys, L["ds_head_top"] - 5, L["ds_head_top"], 8.7))
+    return up, dn
 
 
 def ebox_bodies(L):
-    """Electronics box (XIAO ESP32C6, LM2596, jack) and its lid. PETG."""
+    """Electronics box (XIAO ESP32C6, LM2596 with voltmeter) and its lid, rounded to
+    match the frame; cable gland in the floor, pass-through from the spine. PETG."""
     x0, x1 = L["ebox"]
     y0, y1 = L["box_y"]
-    z0, z1 = L["box_z"]
+    z0, z1 = L["box_z0"], L["box_z1"]
     w = 2.5
-    bx = D(box(x0, x1, y0, y1, z0, z1), box(x0 + w, x1 + 1, y0 + w, y1 - w, z0 + w, z1 - w))
-    corners = [(y0 + 6, z0 + 6), (y0 + 6, z1 - 6), (y1 - 6, z0 + 6), (y1 - 6, z1 - 6)]
-    for (y, z) in corners:                                               # lid bosses
-        U(bx, cylx(y, z, x0 + w - 0.1, x1, 8.0))
-        D(bx, cylx(y, z, x1 - INS_M3[1], x1 + 0.1, INS_M3[0]))
-    for (y, z) in L["box_mounts"]:                                       # to the spine
-        D(bx, cylx(y, z, x0 - 0.1, x0 + w + 0.1, CLR_M3))
-    for (y, z) in L["lm_holes"]:                                         # LM2596 standoffs
-        U(bx, cylx(y, z, x0 + w - 0.1, x0 + w + 6.0, 7.0))
-        D(bx, cylx(y, z, x0 + w + 6.0 - INS_M3[1], x0 + w + 6.1, INS_M3[0]))
-    cx0, cx1 = x1 - 22.0, x1 - 0.3                                       # XIAO cradle
-    U(bx, box(cx0, cx1, L["xiao_y"] - 11.0, L["xiao_y"] + 11.0, z0 + w - 0.1, L["xiao_z"]))
-    D(bx, box(x1 - 21.4 - 0.3, x1 - 0.3 + 0.1, L["xiao_y"] - 8.95, L["xiao_y"] + 8.95,
-              L["xiao_z"] - 2.2, L["xiao_z"] + 1))
-    for y in (y1 - 22, y0 + 10):                                         # cable holes
-        D(bx, cylz(x0 + 20, y, z1 - w - 1, z1 + 1, 8.0))
-    lid = box(x1, x1 + w, y0 + 0.5, y1 - 0.5, z0 + 0.5, z1 - 0.5)
+    bx = D(rbox_x(x0, x1, y0, y1, z0, z1, 5.0), rbox_x(x0 + w, x1 + 1, y0 + w, y1 - w, z0 + w, z1 - w, 3.0))
+    corners = [(y0 + 6.5, z0 + 6.5), (y0 + 6.5, z1 - 6.5), (y1 - 6.5, z0 + 6.5), (y1 - 6.5, z1 - 6.5)]
     for (y, z) in corners:
-        D(lid, cylx(y, z, x1 - 1, x1 + w + 1, CLR_M3))
-    D(lid, cylx(L["jack_y"], L["jack_z"], x1 - 1, x1 + w + 1, 11.2))     # DC jack
-    D(lid, box(x1 - 1, x1 + w + 1, L["xiao_y"] - 5, L["xiao_y"] + 5,
-               L["xiao_z"] - 1.2, L["xiao_z"] + 3.8))                     # USB-C
+        U(bx, cylx(y, z, x0 + w - 0.1, x1, 9.0))
+        insert(bx, (x1, y, z), (-1, 0, 0), "M3", "static")
+    for (y, z) in L["box_mounts"]:
+        D(bx, cylx(y, z, x0 - 0.1, x0 + w + 0.1, CLR["M3"]))
+    for (y, z) in L["lm_holes"]:                            # LM2596 standoffs
+        U(bx, cylx(y, z, x0 + w - 0.1, x0 + w + 6.0, 8.0))
+        insert(bx, (x0 + w + 6.0, y, z), (-1, 0, 0), "M3", "static")
+    cx0, cx1 = x1 - 22.0, x1 - 0.3                          # XIAO cradle
+    U(bx, box(cx0, cx1, L["xiao_y"] - 11.0, L["xiao_y"] + 11.0, z0 + w - 0.1, L["xiao_z"]))
+    D(bx, box(x1 - 21.4 - 0.3, x1 + 0.1, L["xiao_y"] - 9.1, L["xiao_y"] + 9.1,
+              L["xiao_z"] - 2.2, L["xiao_z"] + 1))
+    gx, gy = L["gland"]                                     # 1/4" NPT cable gland, floor
+    D(bx, cylz(gx, gy, z0 - 1, z0 + w + 1, 13.8))
+    Ys = L["Ys"]                                            # motor cable slot, top
+    D(bx, slot("z", (x0 + 11.0, Ys, 0), 5.0, "y", z1 - w - 1, z1 + 1, 10.0))
+    yb1 = min(L["pt_y1"], y1 - w)                           # pass-through from the spine
+    D(bx, rbox_x(x0 - 1, x0 + w + 1, L["pt_y0"], yb1, L["pt_z0"], L["pt_z1"], 3.0))
+    lid = rbox_x(x1, x1 + w, y0, y1, z0, z1, 5.0)
+    for (y, z) in corners:
+        D(lid, cylx(y, z, x1 - 1, x1 + w + 1, CLR["M3"]))
+    lc = L["lm_c"]
+    D(lid, rbox_x(x1 - 1, x1 + w + 1, lc[0] - 22, lc[0] + 2, lc[1] - 7, lc[1] + 7, 2.0))  # display window
+    D(lid, rbox_x(x1 - 1, x1 + w + 1, L["xiao_y"] - 5, L["xiao_y"] + 5,
+                  L["xiao_z"] - 1.2, L["xiao_z"] + 3.8, 1.2))                         # USB-C
     return bx, lid
 
 
-def bought_bodies(L):
-    """Reference bodies for the bought parts, at home position: name -> (body, look, moves)."""
-    S, Yr, Ys, Xs = L["S"], L["Yr"], L["Ys"], L["Xs"]
-    mp1 = L["mp_z1"]
-    out = {}
-    # NEMA17 body: 42.3 square with its usual chamfered vertical edges
-    m = box(Xs - 21.15, Xs + 21.15, Ys - 21.15, Ys + 21.15, mp1, mp1 + 39)
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            D(m, halfspace((Xs + sx * 21.15, Ys + sy * (21.15 - 4.0), 0), (sx, sy, 0)))
-    U(m, cylz(Xs, Ys, mp1 - 2.0, mp1 + 0.01, 22.0), cylz(Xs, Ys, mp1 - 23, mp1 - 1.9, 5.0))
-    out["SERVO42C motor"] = (m, "Paint - Enamel Glossy (Dark Grey)", False)
-    # driver board 39 x 39 behind it; the 6-pin connector sticks out 6 mm past the body
-    drv = box(Xs - 19.5, Xs + 19.5, Ys - 19.5, Ys + 19.5, mp1 + 39, mp1 + 53)
-    U(drv, box(Xs + 19.5, Xs + 27.15, Ys - 8.5, Ys + 8.5, mp1 + 41, mp1 + 51))
-    out["SERVO42C driver"] = (drv, "Plastic - Glossy (Green)", False)
-    cp = D(cylz(Xs, Ys, L["cp_z0"], L["cp_z1"], 19.0),
-           cylz(Xs, Ys, L["cp_z1"] - 12.5, L["cp_z1"] + 1, 5.0),
-           cylz(Xs, Ys, L["cp_z0"] - 1, L["cp_z1"] - 12.5, 8.0))
-    out["Coupler 5x8 D19 L25"] = (cp, "Aluminum - Satin", False)
-    kp = U(box(S - 5, S, Ys - 27.5, Ys + 27.5, L["kp_z"] - 6.5, L["kp_z"] + 6.5),
-           cylz(Xs, Ys, L["kp_z"] - 7.25, L["kp_z"] + 7.25, 28.0))
-    D(kp, cylz(Xs, Ys, L["kp_z"] - 9, L["kp_z"] + 9, 8.0))
-    out["KP08 pillow block"] = (kp, "Aluminum - Satin", False)
-    out["Shaft collar 8 mm"] = (D(cylz(Xs, Ys, L["col_z0"], L["col_z1"], 16.0),
-                                  cylz(Xs, Ys, L["col_z0"] - 1, L["col_z1"] + 1, 8.0)),
-                                "Steel - Satin", False)
-    out["T8 lead screw Tr8x8"] = (cylz(Xs, Ys, L["scr_bot"], L["scr_top"], 8.0), "Stainless Steel - Satin", False)
-    nut = D(U(cylz(Xs, Ys, L["ad_top"], L["ad_top"] + 3.5, 22.0),
-              cylz(Xs, Ys, L["ad_top"] - 11.5, L["ad_top"] + 0.01, 10.2)),
-            cylz(Xs, Ys, L["ad_top"] - 13, L["ad_top"] + 5, 8.0))
-    out["T8 brass nut"] = (nut, "Brass - Polished", True)
-    out["MGN12 rail 150"] = (box(S - 8, S, Yr - 6, Yr + 6, L["rail_z0"], L["rail_z1"]), "Steel - Satin", False)
-    car = D(box(S - 13, S - 3, Yr - 13.5, Yr + 13.5, L["car_z0"], L["car_z1"]),
-            box(S - 8.2, S, Yr - 6.2, Yr + 6.2, L["car_z0"] - 1, L["car_z1"] + 1))
-    out["MGN12H carriage"] = (car, "Steel - Satin", True)
-    # endstop TCST2103 module, arms down, slot across X
-    sx, sy = L["sens_x"], L["blade_y"]
-    sb = D(box(sx - 12.25, sx + 12.25, sy - 3.15, sy + 3.15, L["sens_tip"], L["sens_top"]),
-           box(sx - 1.55, sx + 1.55, sy - 4, sy + 4, L["sens_tip"] - 1, L["sens_tip"] + 7.7))
-    U(sb, box(sx - 16.5, sx + 16.5, sy - 5.1, sy + 5.1, L["sens_top"], L["sens_top"] + 1.6))
-    out["Optical endstop TCST2103"] = (sb, "Plastic - Matte (Black)", False)
-    ys = (L["st_y0"] + L["st_y1"]) / 2
-    out["Up-stop bumper"] = (cylz(S - 6, ys, L["up_stop"], L["up_stop"] + 2, 8.0), "Rubber - Soft", False)
-    ds = U(cylz(S - 6, ys, L["ds_block_top"] - 10, L["ds_head_top"] - 5, 5.0),
-           cylz(S - 6, ys, L["ds_head_top"] - 5, L["ds_head_top"], 8.5),
-           cylz(S - 6, ys, L["ds_block_top"] + 2, L["ds_block_top"] + 6, 9.2),
-           cylz(S - 6, ys, L["ds_head_top"], L["down_stop"], 8.0))
-    out["Down-stop M5 screw + bumper"] = (ds, "Stainless Steel - Satin", False)
-    py0, py1 = L["press_y"] - L["pad_y"] / 2, L["press_y"] + L["pad_y"] / 2
-    out["Felt pad 3 mm"] = (box(-L["pad_x"] / 2 + 3, L["pad_x"] / 2 - 3, py0 + 2, py1 - 2,
-                                L["arm_bot"] - L["felt"], L["arm_bot"]), "Rubber - Soft", True)
-    v = L["vhb"]
-    out["VHB under the rail"] = (box(S - 6, S + 44, 0, L["lip_depth"], L["lip_z"] - v, L["lip_z"]),
-                                 "Plastic - Matte (Blue)", False)
-    out["VHB on the rail face"] = (box(S - 6, S + 44, -v, 0, L["lip_z"], L["lip_top"]),
-                                   "Plastic - Matte (Blue)", False)
-    xb1 = L["ebox"][1]
-    out["Seeed XIAO ESP32C6"] = (U(box(xb1 - 21.3, xb1 - 0.3, L["xiao_y"] - 8.75, L["xiao_y"] + 8.75,
-                                       L["xiao_z"] - 2.0, L["xiao_z"] - 0.8),
-                                   box(xb1 - 7.8, xb1 + 0.6, L["xiao_y"] - 4.5, L["xiao_y"] + 4.5,
-                                       L["xiao_z"] - 0.8, L["xiao_z"] + 2.4)),
-                                 "Plastic - Glossy (Blue)", False)
-    x0b = L["ebox"][0] + 2.5 + 6.0
+# ------------------------------- bought parts ------------------------------------
+def servo42c_bodies(L):
+    Xs, Ys, m = L["Xs"], L["Ys"], L["mp_z1"]
+    h = 21.15
+
+    def body42(z0, z1, ch):
+        b = box(Xs - h, Xs + h, Ys - h, Ys + h, z0, z1)
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                D(b, halfspace((Xs + sx * h, Ys + sy * (h - ch), 0), (sx, sy, 0)))
+        return b
+    caps = U(body42(m, m + 8, 4.5), body42(m + 31, m + 39, 4.5))
+    U(caps, cylz(Xs, Ys, m - 2.0, m + 0.01, 22.0))
+    shaft = D(cylz(Xs, Ys, m - 23, m - 2.0, 5.0), box(Xs - 3, Xs + 3, Ys + 2.0, Ys + 3, m - 24, m - 1.9))
+    stator = body42(m + 8, m + 31, 3.5)
+    pz = m + 41
+    pcb = box(Xs - 19.5, Xs + 19.5, Ys - 19.5, Ys + 19.5, pz, pz + 1.6)
+    for dx in (-15.5, 15.5):
+        for dy in (-15.5, 15.5):
+            U(pcb, cylz(Xs + dx, Ys + dy, m + 39, pz, 5.0))
+    screws = None
+    for dx in (-15.5, 15.5):
+        for dy in (-15.5, 15.5):
+            s = cylz(Xs + dx, Ys + dy, pz + 1.6, pz + 4.6, 5.5)
+            screws = s if screws is None else U(screws, s)
+    con6 = box(Xs + 19.5 - 5.0, Xs + 27.15, Ys - 8.5, Ys + 8.5, pz + 1.6, pz + 10.6)
+    con4 = box(Xs - 5.5, Xs + 5.5, Ys - 19.5 - 1.5, Ys - 19.5 + 5.0, pz + 1.6, pz + 9.6)
+    oled = box(Xs - 6, Xs + 6, Ys - 4, Ys + 6, pz + 1.6, pz + 3.4)
+    btns = None
+    for dx in (-8.0, 0.0, 8.0):
+        b = cylz(Xs + dx, Ys + 16.0, pz + 1.6, pz + 3.1, 3.5)
+        btns = b if btns is None else U(btns, b)
+    return [("SERVO42C motor caps", caps, "Paint - Enamel Glossy (Black)"),
+            ("SERVO42C stator", stator, "Paint - Enamel Glossy (Dark Grey)"),
+            ("SERVO42C shaft 5 mm D", shaft, "Stainless Steel - Satin"),
+            ("SERVO42C driver PCB 39x39", pcb, "Plastic - Matte (Black)"),
+            ("SERVO42C board screws", screws, "Steel - Satin"),
+            ("SERVO42C 6-pin V+ Gnd Com En Stp Dir", con6, "Plastic - Glossy (Green)"),
+            ("SERVO42C 4-pin motor", con4, "Plastic - Glossy (Green)"),
+            ("SERVO42C OLED", oled, "Plastic - Glossy (Blue)"),
+            ("SERVO42C Next Enter Menu", btns, "Plastic - Matte (White)")]
+
+
+def rail_carriage_bodies(L):
+    S, Yr = L["S"], L["Yr"]
+    z0r, z1r = L["rail_z0"], L["rail_z1"]
+    rail = box(S - 8, S, Yr - 6, Yr + 6, z0r, z1r)
+    for sy in (-1, 1):
+        D(rail, cylz(S - 5.0, Yr + sy * 6.0, z0r - 1, z1r + 1, 2.6))      # ball grooves
+    plugs = None
+    for k in range(6):
+        z = z0r + 12.5 + 25 * k
+        D(rail, cylx(Yr, z, S - 8.1, S + 0.1, 3.5), cylx(Yr, z, S - 8.1, S - 3.5, 6.0))
+        if k in (0, 5):
+            pl = cylx(Yr, z, S - 8.0, S - 4.0, 6.0)
+            plugs = pl if plugs is None else U(plugs, pl)
+    c0, c1 = L["car_z0"], L["car_z1"]
+    body = box(S - 13, S - 3, Yr - 13.5, Yr + 13.5, c0 + 6.55, c1 - 6.55)
+    seals = U(box(S - 12.6, S - 3, Yr - 13.2, Yr + 13.2, c0, c0 + 6.55),
+              box(S - 12.6, S - 3, Yr - 13.2, Yr + 13.2, c1 - 6.55, c1))
+    chan = box(S - 8.2, S + 1, Yr - 6.2, Yr + 6.2, c0 - 1, c1 + 1)
+    D(body, tbm.copy(chan))
+    D(seals, chan)
+    for dy in (-10, 10):
+        for dz in (-10, 10):
+            D(body, cylx(Yr + dy, L["zc0"] + dz, S - 13.1, S - 9.5, 2.5))
+    nip = U(cylz(S - 10.5, Yr, c0 - 3.0, c0 + 0.01, 3.0), cylz(S - 10.5, Yr, c0 - 4.5, c0 - 3.0, 4.6))
+    return ([("MGN12 rail 150", rail, "Steel - Satin", False),
+             ("MGN12 rail end plugs", plugs, "Plastic - Glossy (Red)", False)],
+            [("MGN12H carriage body", body, "Steel - Satin"),
+             ("MGN12H end seals", seals, "Plastic - Matte (Black)"),
+             ("MGN12H grease nipple", nip, "Brass - Polished")])
+
+
+def kp08_body(L):
+    S, Xs, Ys, kz = L["S"], L["Xs"], L["Ys"], L["kp_z"]
+    base = U(box(S - 5, S, Ys - 21, Ys + 21, kz - 6.5, kz + 6.5),
+             cyl((S - 5, Ys - 21, kz), (S, Ys - 21, kz), 13.0), cyl((S - 5, Ys + 21, kz), (S, Ys + 21, kz), 13.0))
+    D(base, cyl((S - 6, Ys - 21, kz), (S + 1, Ys - 21, kz), 4.8), cyl((S - 6, Ys + 21, kz), (S + 1, Ys + 21, kz), 4.8))
+    house = U(cylz(Xs, Ys, kz - 6.5, kz + 6.5, 28.0), box(Xs, S - 4.9, Ys - 14, Ys + 14, kz - 6.5, kz + 6.5))
+    U(house, base)
+    D(house, cylz(Xs, Ys, kz - 8, kz + 8, 22.0))
+    ring = D(cylz(Xs, Ys, kz - 7.25, kz + 7.25, 22.0), cylz(Xs, Ys, kz - 8, kz + 8, 8.0))
+    return [("KP08 housing", house, "Aluminum - Satin"), ("KP08 insert bearing", ring, "Steel - Satin")]
+
+
+def coupler_body(L):
+    Xs, Ys, z0, z1 = L["Xs"], L["Ys"], L["cp_z0"], L["cp_z1"]
+    c = D(cylz(Xs, Ys, z0, z1, 19.0), cylz(Xs, Ys, z0 - 1, z1 + 1, 8.0))
+    for i, z in enumerate((z0 + 8.0, z0 + 12.5, z0 + 17.0)):
+        side = 1 if i % 2 == 0 else -1
+        D(c, box(Xs - 10, Xs + 10, Ys - side * 10, Ys + side * 6.5, z - 0.4, z + 0.4))
+    for z in (z0 + 3.5, z1 - 3.5):
+        D(c, cylx(Ys, z, Xs - 10, Xs - 3.5, 3.5))
+    return c
+
+
+def nut_body(L):
+    Xs, Ys = L["Xs"], L["Ys"]
+    t = L["ad_top"] - L["nut_pocket"]                 # flange seat: the pocket floor
+    n = U(cylz(Xs, Ys, t, t + 3.5, 22.0), cylz(Xs, Ys, t - 11.5, t + 0.01, 10.2))
+    D(n, cylz(Xs, Ys, t - 13, t + 5, 8.0))
+    for k in range(4):
+        ang = math.radians(45 + 90 * k)
+        D(n, cylz(Xs + 8 * math.cos(ang), Ys + 8 * math.sin(ang), t - 1, t + 5, 3.5))
+    return n
+
+
+def endstop_bodies(L):
+    """MakerHawk optical endstop (listing drawing): PCB 35 x 11 stadium, holes 28 apart,
+    slot sensor 14.2 long with a 6.3 mm gap centred 14.25 from one end, XH2.54 3-pin
+    at the other end; everything hangs under the PCB."""
+    sx, by = L["sens_x"], L["blade_y"]
+    xe = sx + 14.25
+    pb = L["pcb_bot"]
+    pcb = U(box(xe - 29.5, xe - 5.5, by - 5.5, by + 5.5, pb, pb + 1.6),
+            cylz(xe - 5.5, by, pb, pb + 1.6, 11.0), cylz(xe - 29.5, by, pb, pb + 1.6, 11.0))
+    for u in (3.5, 31.5):
+        D(pcb, cylz(xe - u, by, pb - 1, pb + 3, 3.2))
+    sens = box(xe - 21.4, xe - 7.2, by - 3.2, by + 3.2, L["sens_tip"], pb)
+    D(sens, box(xe - 17.4, xe - 11.1, by - 4, by + 4, L["sens_tip"] - 1, L["sens_tip"] + 8.0))
+    xh = box(xe - 28.4, xe - 22.2, by - 3.7, by + 3.7, pb - 7.0, pb)
+    plug = box(xe - 28.0, xe - 22.6, by - 3.5, by + 3.5, pb - 7.0 - 9.6, pb - 7.0)
+    return [("Endstop PCB (MakerHawk)", pcb, "Plastic - Matte (Black)"),
+            ("Endstop slot sensor", sens, "Plastic - Matte (Black)"),
+            ("Endstop XH2.54 3-pin", xh, "Plastic - Matte (White)"),
+            ("Endstop XH plug + cable", plug, "Plastic - Matte (White)")]
+
+
+def electronics_bodies(L):
+    x0, x1 = L["ebox"]
+    xb = x0 + 2.5 + 6.0
     lc = L["lm_c"]
-    lm = U(box(x0b, x0b + 1.6, lc[0] - 21.5, lc[0] + 21.5, lc[1] - 10.5, lc[1] + 10.5),
-           box(x0b + 1.6, x0b + 14, lc[0] - 16, lc[0] + 16, lc[1] - 9, lc[1] + 9))
-    out["LM2596 buck (set 5.0 V, sealed)"] = (lm, "Plastic - Glossy (Blue)", False)
-    out["DC jack 5.5x2.1 panel"] = (U(cylx(L["jack_y"], L["jack_z"], xb1 - 14, xb1 + 2.5, 10.8),
-                                      cylx(L["jack_y"], L["jack_z"], xb1 + 2.5, xb1 + 4.5, 13.5)),
-                                    "Plastic - Matte (Black)", False)
-    return out
+    pcb = box(xb, xb + 1.6, lc[0] - 33.15, lc[0] + 33.15, lc[1] - 18.15, lc[1] + 18.15)
+    for (y, z) in L["lm_holes"]:
+        D(pcb, cylx(y, z, xb - 1, xb + 3, 3.2))
+    disp = box(xb + 1.6, xb + 9.0, lc[0] - 21, lc[0] + 1, lc[1] - 6, lc[1] + 6)
+    ind = cyl((xb + 1.6, lc[0] + 12, lc[1] - 4), (xb + 8.6, lc[0] + 12, lc[1] - 4), 12.5)
+    chip = box(xb + 1.6, xb + 6.1, lc[0] + 4, lc[0] + 14, lc[1] + 6, lc[1] + 15)
+    caps = U(cyl((xb + 1.6, lc[0] + 25, lc[1] + 8), (xb + 12.6, lc[0] + 25, lc[1] + 8), 8.0),
+             cyl((xb + 1.6, lc[0] - 25, lc[1] + 8), (xb + 12.6, lc[0] - 25, lc[1] + 8), 8.0))
+    term = U(box(xb + 1.6, xb + 11.6, lc[0] - 33, lc[0] - 25.5, lc[1] - 10, lc[1] + 0),
+             box(xb + 1.6, xb + 11.6, lc[0] + 25.5, lc[0] + 33, lc[1] - 10, lc[1] + 0))
+    pot = box(xb + 1.6, xb + 11.6, lc[0] - 8, lc[0] + 2, lc[1] + 9, lc[1] + 14)
+    xy = L["xiao_y"]
+    xz = L["xiao_z"]
+    xiao = box(x1 - 21.3, x1 - 0.3, xy - 8.9, xy + 8.9, xz - 2.0, xz - 1.0)
+    can = box(x1 - 19.0, x1 - 8.0, xy - 6.5, xy + 6.5, xz - 1.0, xz + 1.4)
+    usb = box(x1 - 7.6, x1 + 0.4, xy - 4.47, xy + 4.47, xz - 1.0, xz + 2.26)
+    gx, gy = L["gland"]
+    z0 = L["box_z0"]
+    gland = U(cylz(gx, gy, z0 - 12.0, z0 - 1.99, 15.0), cylz(gx, gy, z0 - 2.0, z0, 18.0),
+              cylz(gx, gy, z0 + 2.5, z0 + 6.5, 18.0))
+    D(gland, cylz(gx, gy, z0 - 13, z0 + 7, 6.0))
+    return [("LM2596 PCB 66x36 (voltmeter version)", pcb, "Plastic - Glossy (Blue)"),
+            ("LM2596 display", disp, "Plastic - Glossy (Red)"),
+            ("LM2596 inductor", ind, "Plastic - Matte (Black)"),
+            ("LM2596 chip", chip, "Plastic - Matte (Black)"),
+            ("LM2596 capacitors", caps, "Aluminum - Satin"),
+            ("LM2596 terminal blocks", term, "Plastic - Glossy (Blue)"),
+            ("LM2596 trim pot", pot, "Plastic - Glossy (Blue)"),
+            ("Seeed XIAO ESP32C6 PCB", xiao, "Plastic - Matte (Black)"),
+            ("XIAO shield can", can, "Steel - Satin"),
+            ("XIAO USB-C", usb, "Steel - Satin"),
+            ("Cable gland 1/4 NPT (XHF)", gland, "Plastic - Matte (Black)")]
 
 
 def pedal_placeholder(L):
@@ -593,7 +857,6 @@ def pedal_placeholder(L):
 
 # ------------------------------- the scan ----------------------------------------
 def ensure_scan(design, scale, x_shift):
-    """(Re)import the levelled Polycam scan at `scale` if it isn't there at that scale."""
     root = design.rootComponent
     tag = "%.4f,%.2f" % (scale, x_shift)
     old = None
@@ -649,7 +912,7 @@ def ensure_scan(design, scale, x_shift):
 
 # ------------------------------- assembly ----------------------------------------
 def add_part(parent, name, bodies, light=True):
-    """bodies: list of (temp_body, appearance_name, body_name)."""
+    """bodies: list of (temp_body, appearance_name, body_name). Returns the occurrence."""
     occ = parent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     comp = occ.component
     comp.name = name
@@ -663,7 +926,6 @@ def add_part(parent, name, bodies, light=True):
     for i, (_, apname, bname) in enumerate(bodies):
         body = comp.bRepBodies.item(i)
         body.name = bname
-        # once a library appearance has been used it lives in the design; reuse that copy
         ap = None
         if apname:
             ap = design.appearances.itemByName(apname) or lib.appearances.itemByName(apname)
@@ -673,8 +935,152 @@ def add_part(parent, name, bodies, light=True):
     return occ
 
 
+def add_group(parent, name):
+    occ = parent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+    occ.component.name = name
+    return occ.component
+
+
+def threaded_screw(parent, L):
+    """Tr8x8 lead screw (8 mm major, 2 mm pitch, 4 starts, 8 mm lead) as a real thread:
+    the 4-lobed cross-section swept along the axis with a 360 deg turn per 8 mm.
+    Falls back to a plain 8 mm rod if the sweep fails."""
+    Xs, Ys, z0, z1 = L["Xs"], L["Ys"], L["scr_bot"], L["scr_top"]
+    occ = parent.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+    comp = occ.component
+    comp.name = "T8 lead screw Tr8x8 4-start (buy, in set)"
+
+    def f(u):                                   # axial profile, period 2 mm (Tr8x2 flank 15 deg)
+        rmaj, rmin = 4.0, 2.85
+        if u < 0.73:
+            return rmaj
+        if u < 1.065:
+            return rmaj - (rmaj - rmin) * (u - 0.73) / 0.335
+        if u < 1.665:
+            return rmin
+        return rmin + (rmaj - rmin) * (u - 1.665) / 0.335
+    ok = True
+    pl_in = comp.constructionPlanes.createInput()
+    pl_in.setByOffset(comp.xYConstructionPlane, adsk.core.ValueInput.createByReal(z0 * MM))
+    plane = comp.constructionPlanes.add(pl_in)
+    sk = comp.sketches.add(plane)
+    pts = adsk.core.ObjectCollection.create()
+    n = 160
+    for i in range(n):
+        th = 2 * math.pi * i / n
+        u = (-8.0 * th / (2 * math.pi)) % 2.0
+        r = f(u)
+        pts.add(sk.modelToSketchSpace(P(Xs + r * math.cos(th), Ys + r * math.sin(th), z0)))
+    pts.add(pts.item(0))
+    sk.sketchCurves.sketchFittedSplines.add(pts)
+    sk2 = comp.sketches.add(comp.xZConstructionPlane)
+    line = sk2.sketchCurves.sketchLines.addByTwoPoints(sk2.modelToSketchSpace(P(Xs, Ys, z0)),
+                                                       sk2.modelToSketchSpace(P(Xs, Ys, z1)))
+    note = "threaded"
+    if sk.profiles.count == 0:
+        ok = False
+        note = "no closed profile"
+    if ok:
+        path = comp.features.createPath(line, False)
+        si = comp.features.sweepFeatures.createInput(sk.profiles.item(0), path,
+                                                     adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+        si.twistAngle = adsk.core.ValueInput.createByString("%g deg" % (360.0 * (z1 - z0) / 8.0))
+        try:
+            comp.features.sweepFeatures.add(si)
+        except Exception as e:          # cosmetic only: fall back to a plain rod below
+            ok = False
+            note = "sweep failed (%s)" % str(e).splitlines()[0][:80]
+    if not ok:
+        bf = comp.features.baseFeatures.add()
+        bf.startEdit()
+        comp.bRepBodies.add(cylz(Xs, Ys, z0, z1, 8.0), bf)
+        bf.finishEdit()
+    sk.isVisible = False
+    sk2.isVisible = False
+    plane.isLightBulbOn = False
+    lib = app.materialLibraries.itemByName("Fusion Appearance Library")
+    design = adsk.fusion.Design.cast(app.activeProduct)
+    ap = design.appearances.itemByName("Stainless Steel - Satin") or lib.appearances.itemByName("Stainless Steel - Satin")
+    for i in range(comp.bRepBodies.count):
+        comp.bRepBodies.item(i).appearance = ap
+        comp.bRepBodies.item(i).name = "Tr8x8 lead screw"
+    return note
+
+
+def find_occ(root, name):
+    for i in range(root.allOccurrences.count):
+        o = root.allOccurrences.item(i)
+        if o.component.name == name:
+            return o
+    return None
+
+
+def slider_joint(root, occ_a, occ_b, zmin, zmax, name):
+    body = occ_b.bRepBodies.item(0)
+    geo = adsk.fusion.JointGeometry.createByPoint(body.vertices.item(0))
+    ji = root.asBuiltJoints.createInput(occ_a, occ_b, geo)
+    ji.setAsSliderJointMotion(adsk.fusion.JointDirections.ZAxisJointDirection)
+    j = root.asBuiltJoints.add(ji)
+    j.name = name
+    lim = adsk.fusion.SliderJointMotion.cast(j.jointMotion).slideLimits
+    lim.isMinimumValueEnabled = True
+    lim.minimumValue = zmin * MM
+    lim.isMaximumValueEnabled = True
+    lim.maximumValue = zmax * MM
+    return j
+
+
+def round_frame_top(root, L, body):
+    """2.5 mm rounds on the frame's top: the plate's outer rim (on the motor lip), its two
+    vertical edges over the spine and the spine's exposed top edges, plus a 1 mm lead-in on
+    the motor pocket. Done with a real Fusion fillet on a scratch copy, then copied back,
+    so the assembly, the interference check and frame.stl all get the same rounds."""
+    S, T, Xs, Ys = L["S"], L["T"], L["Xs"], L["Ys"]
+    mp0, zt = L["mp_z0"], L["mp_z1"] + L["motor_lip"]
+    pk = 21.6 if L["motor_lip"] > 0 else -1.0
+    occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+    comp = occ.component
+    comp.name = SCRATCH_NAME
+    bf = comp.features.baseFeatures.add()
+    bf.startEdit()
+    comp.bRepBodies.add(body, bf)
+    bf.finishEdit()
+    b = comp.bRepBodies.item(0)
+    outer, inner = adsk.core.ObjectCollection.create(), adsk.core.ObjectCollection.create()
+
+    def near(a, v):
+        return abs(a - v) < 0.02
+    for e in b.edges:
+        if e.geometry.curveType != adsk.core.Curve3DTypes.Line3DCurveType:
+            continue
+        p, q = e.startVertex.geometry, e.endVertex.geometry
+        x0, y0, z0, x1, y1, z1 = p.x / MM, p.y / MM, p.z / MM, q.x / MM, q.y / MM, q.z / MM
+        mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+        if near(z0, zt) and near(z1, zt):
+            (inner if abs(mx - Xs) <= pk and abs(my - Ys) <= pk else outer).add(e)
+        elif (near(x0, S + T) and near(x1, S + T) and near(y0, y1)
+              and (near(y0, Ys - 31.5) or near(y0, Ys + 31.5)) and min(z0, z1) > mp0 - 0.02):
+            outer.add(e)                                # plate corners above the spine
+        elif (near(z0, mp0) and near(z1, mp0) and min(x0, x1) > S - 0.02
+              and max(x0, x1) < S + T + 0.02 and abs(my - Ys) > 32.0):
+            outer.add(e)                                # spine top, behind and in front
+    fi = comp.features.filletFeatures.createInput()
+    fi.edgeSetInputs.addConstantRadiusEdgeSet(outer, adsk.core.ValueInput.createByReal(2.5 * MM), False)
+    if inner.count:
+        fi.edgeSetInputs.addConstantRadiusEdgeSet(inner, adsk.core.ValueInput.createByReal(1.0 * MM), False)
+    ff = comp.features.filletFeatures.add(fi)
+    out = tbm.copy(comp.bRepBodies.item(0))
+    print("frame rounds: %d edges at 2.5 mm, %d at 1 mm" % (outer.count, inner.count))
+    ff.deleteMe()
+    bf.deleteMe()
+    occ.deleteMe()
+    return out
+
+
 def delete_old(root):
-    for name in (ASM_NAME, PRINT_NAME):
+    for i in range(root.asBuiltJoints.count - 1, -1, -1):
+        root.asBuiltJoints.item(i).deleteMe()
+    for name in (ASM_NAME, PRINT_NAME, SCRATCH_NAME):
         for i in range(root.occurrences.count - 1, -1, -1):
             o = root.occurrences.item(i)
             if o.component.name == name:
@@ -685,46 +1091,49 @@ def interference(parts, L):
     """parts: list of (name, temp_body, moves). Checks home, up stop and down stop."""
     report = []
     states = [("home", 0.0), ("up stop", L["up_margin"]), ("down stop", -L["stroke"])]
-    skip = {frozenset(("MGN12H carriage", "MGN12 rail 150"))}
+    skip = {frozenset(("MGN12H carriage body", "MGN12 rail 150")),
+            frozenset(("MGN12H end seals", "MGN12 rail 150"))}
     for sname, dz in states:
         placed = [(n, moved(b, dz=dz) if mv else b, mv) for (n, b, mv) in parts]
         for i in range(len(placed)):
             for j in range(i + 1, len(placed)):
                 ni, bi, mi = placed[i]
                 nj, bj, mj = placed[j]
-                if not (mi or mj) or frozenset((ni, nj)) in skip:
+                if mi == mj or frozenset((ni, nj)) in skip:
                     continue
                 if sname == "down stop" and "Sustain pedal" in (ni + nj):
-                    continue                       # the pedal moves with the pad there
+                    continue
                 a = tbm.copy(bi)
                 ok = tbm.booleanOperation(a, tbm.copy(bj), adsk.fusion.BooleanTypes.IntersectionBooleanType)
                 if ok and a.faces.count > 0 and a.volume > 5e-4:
                     report.append("%s: %s x %s = %.1f mm3" % (sname, ni, nj, a.volume * 1000))
-    stat = [(n, b) for (n, b, mv) in parts if not mv]
-    for i in range(len(stat)):
-        for j in range(i + 1, len(stat)):
-            a = tbm.copy(stat[i][1])
-            ok = tbm.booleanOperation(a, tbm.copy(stat[j][1]), adsk.fusion.BooleanTypes.IntersectionBooleanType)
-            if ok and a.faces.count > 0 and a.volume > 5e-4:
-                report.append("static: %s x %s = %.1f mm3" % (stat[i][0], stat[j][0], a.volume * 1000))
+    for grp in (True, False):                     # parts that move together, at home
+        same = [(n, b) for (n, b, mv) in parts if mv == grp]
+        for i in range(len(same)):
+            for j in range(i + 1, len(same)):
+                if frozenset((same[i][0], same[j][0])) in skip:
+                    continue
+                a = tbm.copy(same[i][1])
+                ok = tbm.booleanOperation(a, tbm.copy(same[j][1]), adsk.fusion.BooleanTypes.IntersectionBooleanType)
+                if ok and a.faces.count > 0 and a.volume > 5e-4:
+                    report.append("home: %s x %s = %.1f mm3" % (same[i][0], same[j][0], a.volume * 1000))
     return report
 
 
-# how each printed part lies on the bed: rotation (axis, degrees) or None
 PRINT_POSE = {
-    "Lip bracket": ((1, 0, 0), 90),          # on its spine-side face; tongue stands up
-    "Electronics box": ((0, 1, 0), -90),     # opening up
+    "Piano mount": ((1, 0, 0), 90),          # on its front face; the tongue stands up
+    "Spacer 4 mm": ((1, 0, 0), 90),
+    "Electronics box": ((0, 1, 0), -90),
     "Electronics box lid": ((0, 1, 0), -90),
-    "Bellows shelf": ((0, 1, 0), 90),        # on the face that meets the spine
+    "Bellows shelf": ((0, 1, 0), 90),
     "Endstop bracket": ((0, 1, 0), 90),
-    "Tail cap": ((1, 0, 0), 180),            # flange on the bed
-    "Coupler shield": ((1, 0, 0), 180),      # top on the bed
-    "Driver cap": ((1, 0, 0), 180),          # top on the bed
-    "Riser": ((1, 0, 0), 180),               # top plate on the bed
+    "Tail cap": ((1, 0, 0), 180),
+    "Coupler shield": ((1, 0, 0), 180),
+    "Driver cap": ((1, 0, 0), 180),
+    "Down-stop cap": ((1, 0, 0), 180),
 }
 
 def print_pose(name, body):
-    """Copy of a printed part turned to its print orientation, resting on Z = 0."""
     b = tbm.copy(body)
     pose = PRINT_POSE.get(name)
     if pose:
@@ -741,6 +1150,8 @@ def print_pose(name, body):
 def run(_context):
     design = adsk.fusion.Design.cast(app.activeProduct)
     root = design.rootComponent
+    for g in _INSERTS:
+        _INSERTS[g] = []
     p = read_params(design)
     L = layout(p)
     place(L)
@@ -748,94 +1159,145 @@ def run(_context):
     for msg in problems:
         print("LAYOUT PROBLEM:", msg)
     print(ensure_scan(design, p["scan_scale"], p["scan_x_shift"]))
-
     delete_old(root)
-    asm_occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
-    asm = asm_occ.component
-    asm.name = ASM_NAME
 
+    frame = round_frame_top(root, L, frame_body(L))
+    arm = arm_body(L)
+    pad = pad_body(L)
+    mount = mount_body(L)
     ebox, lid = ebox_bodies(L)
-    bel_home = bellows_body(L, L["shelf_z0"] + 2.5 - (L["ad_top"] + 3.5), L["ad_top"] + 3.5)
-    CF, PG, TPU = "Plastic - Matte (Black)", "Plastic - Matte (Gray)", "Rubber - Hard"
-    printed = [
-        ("Frame", frame_body(L), CF, "PA6-CF", False),
-        ("Pusher arm", arm_body(L), CF, "PA6-CF", True),
-        ("Lip bracket", lip_bracket_body(L), CF, "PA6-CF", False),
-        ("Bellows shelf", shelf_body(L), CF, "PA6-CF", False),
-        ("Endstop bracket", endstop_bracket_body(L), CF, "PA6-CF", False),
-        ("Electronics box", ebox, PG, "PETG", False),
-        ("Electronics box lid", lid, PG, "PETG", False),
-        ("Tail cap", tail_cap_body(L), CF, "PETG", True),
-        ("Coupler shield", coupler_shield_body(L), CF, "PETG", False),
-        ("Driver cap", driver_cap_body(L), CF, "PETG", False),
+    up_b, dn_b = bumper_bodies(L)
+    bel_home = bellows_body(L, L["shelf_z0"] + 2.5 - L["bel_z0"], L["bel_z0"])
+    static_printed = [
+        ("Frame", frame, CF, "PA6-CF"),
+        ("Bellows shelf", shelf_body(L), CF, "PA6-CF"),
+        ("Endstop bracket", endstop_bracket_body(L), CF, "PA6-CF"),
+        ("Shaft collar", collar_body(L), CF, "PA6-CF"),
+        ("5-8 mm shaft sleeve", sleeve_body(L), CF, "PA6-CF"),
+        ("Electronics box", ebox, CF, "PETG"),
+        ("Electronics box lid", lid, CF, "PETG"),
+        ("Coupler shield", coupler_shield_body(L), CF, "PETG"),
+        ("Driver cap", driver_cap_body(L), CF, "PETG"),
+        ("Up-stop bumper", up_b, TPU, "TPU 95A"),
+        ("Down-stop cap", dn_b, TPU, "TPU 95A"),
     ]
-    if L["rz"] > 0:
-        printed.append(("Riser", riser_body(L), PG, "PETG", False))
-    for (n, b, ap, mat, _) in printed:
-        add_part(asm, "%s (print, %s)" % (n, mat), [(tbm.copy(b), ap, n)])
-    add_part(asm, "Screw bellows (print, TPU 95A)", [(tbm.copy(bel_home), TPU, "Screw bellows")])
-    bought = bought_bodies(L)
-    for n, (b, ap, _) in bought.items():
-        add_part(asm, n + " (buy)", [(tbm.copy(b), ap, n)])
+    moving_printed = [
+        ("Pusher arm", arm, CF, "PA6-CF"),
+        ("Pad", pad, CF, "PA6-CF"),
+        ("Pad cushion", cushion_body(L), TPU, "TPU 95A"),
+        ("Tail cap", tail_cap_body(L), CF, "PETG"),
+    ]
+    rail_parts, car_parts = rail_carriage_bodies(L)
+    static_bought = servo42c_bodies(L) + kp08_body(L) + endstop_bodies(L) + electronics_bodies(L)
+    static_bought += [("Coupler 8x8 D19 L25 (in set)", coupler_body(L), "Aluminum - Satin")]
+    static_bought += [(n, b, ap) for (n, b, ap, _) in rail_parts]
+    ys = (L["st_y0"] + L["st_y1"]) / 2
+    S = L["S"]
+    m5 = U(cylz(S - 6, ys, L["ds_block_top"] - 8, L["ds_head_top"] - 5, 5.0),
+           cylz(S - 6, ys, L["ds_head_top"] - 5, L["ds_head_top"], 8.5),
+           cylz(S - 6, ys, L["ds_block_top"] + 2, L["ds_block_top"] + 6, 9.2))
+    static_bought += [("Down-stop M5x25 + jam nut", m5, "Stainless Steel - Satin")]
+    moving_bought = car_parts + [("T8 brass nut", nut_body(L), "Brass - Polished")]
     pedal = pedal_placeholder(L)
-    add_part(asm, "Sustain pedal (placeholder from scan)", [(tbm.copy(pedal), "Brass - Matte", "Sustain pedal")])
 
-    # interference (the bellows flexes, so it is left out)
-    parts = [(n, b, mv) for (n, b, _, _, mv) in printed]
-    parts += [(n, b, mv) for n, (b, _, mv) in bought.items()]
-    parts += [("Sustain pedal", pedal, False)]
+    # --- assembly tree ---
+    asm = add_group(root, ASM_NAME)
+    add_part(asm, MOUNT_NAME, [(tbm.copy(mount), CF, "Piano mount")])
+    add_part(asm, "Heat-set inserts (Part A)", [(b, GOLD, "insert") for b in _INSERTS["mount"]])
+    add_part(asm, "Sustain pedal (placeholder from scan)", [(tbm.copy(pedal), "Brass - Matte", "Sustain pedal")])
+    act = add_group(asm, ACT_NAME)
+    for (n, b, ap, mat) in static_printed:
+        add_part(act, "%s (print, %s)" % (n, mat), [(tbm.copy(b), ap, n)])
+    add_part(act, "Screw bellows (print, TPU 95A)", [(tbm.copy(bel_home), TPU, "Screw bellows")])
+    for (n, b, ap) in static_bought:
+        add_part(act, n + " (buy)", [(tbm.copy(b), ap, n)])
+    add_part(act, "Heat-set inserts", [(b, GOLD, "insert") for b in _INSERTS["static"]])
+    screw_note = threaded_screw(act, L)
+    mov = add_group(act, MOV_NAME)
+    for (n, b, ap, mat) in moving_printed:
+        add_part(mov, "%s (print, %s)" % (n, mat), [(tbm.copy(b), ap, n)])
+    for (n, b, ap) in moving_bought:
+        add_part(mov, n + " (buy)", [(tbm.copy(b), ap, n)])
+    add_part(mov, "Heat-set inserts (moving)", [(b, GOLD, "insert") for b in _INSERTS["moving"]])
+
+    # --- joints: the carriage through its stroke; Part B on Part A within its slots ---
+    jnote = []
+    o_mov, o_frame = find_occ(root, MOV_NAME), find_occ(root, "Frame (print, PA6-CF)")
+    o_act, o_mount = find_occ(root, ACT_NAME), find_occ(root, MOUNT_NAME)
+    slider_joint(root, o_mov, o_frame, -L["stroke"], p["up_margin"], "Carriage stroke")
+    jnote.append("carriage stroke %.1f..+%.1f" % (-L["stroke"], p["up_margin"]))
+    slider_joint(root, o_act, o_mount, -12.0, 12.0, "Part B height on Part A")
+    jnote.append("Part B on Part A -12..+12")
+
+    # --- interference (inserts, bellows, threaded screw left out) ---
+    parts = [(n, b, False) for (n, b, _, _) in static_printed]
+    parts += [(n, b, False) for (n, b, _) in static_bought]
+    parts += [("Piano mount", mount, False), ("Sustain pedal", pedal, False),
+              ("Lead screw (envelope)", cylz(L["Xs"], L["Ys"], L["scr_bot"], L["scr_top"], 8.0), False)]
+    parts += [(n, b, True) for (n, b, _, _) in moving_printed]
+    parts += [(n, b, True) for (n, b, _) in moving_bought]
     rep = interference(parts, L)
 
-    # print layout (hidden) for the STL export; the bellows prints at its free length
-    pocc = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
-    pcomp = pocc.component
-    pcomp.name = PRINT_NAME
-    prints = [(n, b, ap) for (n, b, ap, _, _) in printed]
-    prints.append(("Screw bellows", bellows_body(L, 34.0, 0.0), TPU))
+    # --- print layout (hidden) ---
+    pcomp = add_group(root, PRINT_NAME)
+    prints = [(n, b, ap) for (n, b, ap, _) in static_printed + moving_printed]
+    prints += [("Piano mount", mount, CF), ("Spacer 4 mm", spacer_body(L), CF),
+               ("Screw bellows", bellows_body(L, 34.0, 0.0), TPU)]
     x = 0.0
+    sizes = []
     for (n, b, ap) in prints:
         pb = print_pose(n, b)
         bb = pb.boundingBox
+        sizes.append((n, (bb.maxPoint.x - bb.minPoint.x) / MM, (bb.maxPoint.y - bb.minPoint.y) / MM,
+                      (bb.maxPoint.z - bb.minPoint.z) / MM, b.volume))
         t = adsk.core.Matrix3D.create()
         t.translation = Vec(x * MM, 0, 0)
         tbm.transform(pb, t)
         add_part(pcomp, n, [(pb, ap, n)])
         x += (bb.maxPoint.x - bb.minPoint.x) / MM + 20
-    pocc.isLightBulbOn = False
+    find_occ(root, PRINT_NAME).isLightBulbOn = False
 
     print("parameters:", ", ".join("%s=%g" % (k, p[k]) for k, _, _, _ in PARAMS))
-    for k in ("S", "arm_bot", "zc0", "ad_top", "stroke", "up_stop", "down_stop", "shelf_z0",
-              "kp_z", "mp_z0", "mot_z1", "rail_z0", "rail_z1", "scr_bot", "scr_top", "rz"):
+    for k in ("S", "Yr", "felt_bot", "arm_bot", "ad_top", "stroke", "down_stop", "up_stop", "kp_z",
+              "mp_z0", "mot_z1", "rail_z0", "rail_z1", "z_fb", "box_z0", "box_z1", "fl_z0", "fl_z1"):
         print("  %-10s %7.1f" % (k, L[k]))
-    for (n, b, ap) in prints:
-        pb = print_pose(n, b)
-        bb = pb.boundingBox
-        print("  print %-20s %5.0f x %5.0f x %5.0f mm  %6.1f cm3" % (
-            n, (bb.maxPoint.x - bb.minPoint.x) / MM, (bb.maxPoint.y - bb.minPoint.y) / MM,
-            (bb.maxPoint.z - bb.minPoint.z) / MM, b.volume))
+    for (n, sx, sy, sz, v) in sizes:
+        print("  print %-22s %5.0f x %5.0f x %5.0f mm  %6.1f cm3" % (n, sx, sy, sz, v))
+    print("inserts: %d static, %d moving, %d in Part A" % (len(_INSERTS["static"]), len(_INSERTS["moving"]),
+                                                           len(_INSERTS["mount"])))
+    print("lead screw:", screw_note)
+    print("joints:", "; ".join(jnote))
     print("interference:", "none" if not rep else "")
     for r in rep:
         print("  ", r)
     print("layout problems:", "none" if not problems else len(problems))
 
 
+def pedal_design():
+    """The open design that holds the actuator, whichever document is in front."""
+    for i in range(app.documents.count):
+        d = app.documents.item(i)
+        des = adsk.fusion.Design.cast(d.products.itemByProductType("DesignProductType"))
+        if des is None:
+            continue
+        r = des.rootComponent
+        for j in range(r.occurrences.count):
+            if r.occurrences.item(j).component.name == ASM_NAME:
+                return des
+    raise RuntimeError("no open design holds '%s'" % ASM_NAME)
+
+
 def export(out_dir):
-    """STL per printed part (print orientation), STEP of the assembly, f3d archive."""
-    design = adsk.fusion.Design.cast(app.activeProduct)
+    design = pedal_design()
     root = design.rootComponent
     em = design.exportManager
     stl_dir = os.path.join(out_dir, "stl")
     os.makedirs(stl_dir, exist_ok=True)
-    for f in os.listdir(stl_dir):                    # parts may have been renamed/removed
+    for f in os.listdir(stl_dir):
         if f.endswith(".stl"):
             os.remove(os.path.join(stl_dir, f))
-    pr = asmc = None
-    for i in range(root.occurrences.count):
-        o = root.occurrences.item(i)
-        if o.component.name == PRINT_NAME:
-            pr = o.component
-        if o.component.name == ASM_NAME:
-            asmc = o.component
+    pr = find_occ(root, PRINT_NAME).component
+    asmc = find_occ(root, ASM_NAME).component
     names = []
     for i in range(pr.occurrences.count):
         comp = pr.occurrences.item(i).component
