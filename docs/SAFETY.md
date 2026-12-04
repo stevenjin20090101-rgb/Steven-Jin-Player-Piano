@@ -99,6 +99,22 @@ never ignore those return values.
    `piano_stop_for_update()`: ending a bench signal test (`i2cwave`) clears
    it. `restart` (2.1.1) sets it the same way for its 200 ms before the reset.
 
+10. **Playing like a pianist adds no hold time** (2.1.7, all off by default; docs/BLE_SETTINGS.md).
+   The *hold drop* (`holdpwm`/`holdafter`) is one more write to a coil already believed ON: it
+   lowers the current, never moves `s_onAt`, never extends any ceiling, is skipped while energize
+   is inhibited, lands only on the same energize it was planned for (same anchor, no OFF owed),
+   and is cancelled by every OFF attempt, a manual strike, a new strike and `allKeysOff()`; while
+   one is pending `coilsVerifiedOff()` stays false. It is the same number of bus writes per note
+   as the release cushion removed in 2.1.4, so it stays off until the bench has watched
+   `i2cFails` with it on. The *strike-delay line* (`strikecomp`, `src/strike_comp.cpp`) sits in
+   front of the dispatcher and drives nothing itself: each event it holds (at most 150 ms) reaches
+   `dispatchNoteOn`/`dispatchNoteOff` unchanged, so every rule above applies. A full pool never
+   holds a release back (the event goes at once, after that key's own waiting events); every stop
+   that flushes the note queue, plus `off`, `panic` and CC 120/121/123, also flushes the line next
+   to its `allKeysOff()`, and the `i2cwave` start, which releases nothing until its arguments
+   pass, sends the waiting releases on instead of dropping them. `tools/dispatch-sim` scenarios
+   `comp` and `holddrop`.
+
 **The Bluetooth lock never gates a release** (2.1.0, `docs/BLE_LOCK.md`): NoteOff, CC 120/121/123,
 CC64 below 64, `off`, `broadcast`, the disconnect stop and the hold watchdog work for every connection,
 trusted or not; the lock only drops NoteOns, pedal-down and commands that change or drive something.

@@ -76,7 +76,7 @@ bool energize_inhibited();
 // True only when every coil is verified OFF and nothing is waiting to change
 // that: every board, ONLINE OR OFFLINE, has all 12 channels confirmed off
 // (no s_onAt, no s_needOff), and no key has a pending fire, pending release,
-// held note or queued repeat. Read-only — clears nothing (rule 1);
+// held note or queued repeat, and no hold drop (2.1.7) is pending. Read-only — clears nothing (rule 1);
 // an offline board's believed-on coil keeps it false (rule 5).
 bool coilsVerifiedOff();
 
@@ -147,6 +147,38 @@ extern uint8_t  g_velSteps;            // 0 = smooth, else 2..8 bands
 extern StepRow  g_stepTable[128];
 extern uint32_t g_stepTableGen;        // bumped on every change (auto-save sees it)
 uint8_t step_keys_calibrated();        // keys with a calibration row
+
+// Smooth loudness through the measured points (2.1.7, `velsmooth`, default 0).
+// With Full Power off, velsteps N >= 2 and velsmooth on, a note no longer snaps
+// to a step: velocity x velmult x volume (clamped 1..127) gives a position
+// x = (v - 1) / 126 x (n - 1) along the key's row, and the PWM is the straight
+// line between the two neighbouring row values (v 1 = the first, v 127 = the
+// last). A flurry adds (n - 1) / (N - 1) to x, capped at the end. A key with no
+// row is the smooth curve over min..max with velcurve, then per-key force.
+// velsmooth 0 is 2.1.5/2.1.6 exactly.
+extern bool g_velSmooth;
+// Where this note sits on its key's loudness row, before any flurry lift:
+// 0..n-1, where n is the key's row length (or N for a key with no row). A whole
+// index when snapping (the band mapped onto the row, as the strike uses), a
+// fraction with velsmooth. Only meaningful with velsteps >= 2 (the caller
+// checks). The strike and the strike-delay compensation (strike_comp.h) share it.
+float step_row_position(uint8_t midi_note, uint8_t velocity);
+
+// Hold drop (2.1.7, `holdpwm` / `holdafter`, off by default). Once a hammer has
+// struck, a key needs far less current to stay down. With Full Power off and
+// g_holdPwm > 0, a note struck by the dispatcher above g_holdPwm is rewritten to
+// g_holdPwm once, g_holdAfterMs after its strike, if it is still on. One more
+// write to an energized coil: it never moves the hold watchdog's anchor, never
+// extends any ceiling, and is skipped while energize is inhibited. A failed
+// write is retried on later ticks, three tries at most, then dropped (the coil
+// stays at its strike level). Cancelled by anything that turns the coil off or
+// re-strikes it; never applied to `fire`, `rawnote`, `calstrike` or the sweep.
+#define HOLD_PWM_MIN          200
+#define DEFAULT_HOLD_AFTER_MS 80
+#define HOLD_AFTER_MIN_MS     20
+#define HOLD_AFTER_MAX_MS     500
+extern uint16_t g_holdPwm;       // 0 = off, else HOLD_PWM_MIN..4095
+extern uint16_t g_holdAfterMs;   // HOLD_AFTER_MIN_MS..HOLD_AFTER_MAX_MS
 
 // One calibration strike (2.1.5): this key at a raw PWM (1..4096) for `ms`,
 // then the verified OFF, through manualFireNote() — the hold watchdog, the

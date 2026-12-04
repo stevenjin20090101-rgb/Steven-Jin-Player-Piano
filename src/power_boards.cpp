@@ -117,6 +117,24 @@ static bool s_energizeInhibit = false;
 // glitched OFF is re-hammered within ~10 ms, not left for up to g_maxHoldMs.
 static bool s_needOff[8][12] = {{false}};
 
+// Hold drop (2.1.7, power_boards.h): the pending rewrite of a struck coil down
+// to g_holdPwm. s_holdAt = when (0 = none); s_holdAnchor = s_onAt when it was
+// scheduled, so a drop never lands on a coil that has been verified off and
+// energized again since; s_holdFrom = the strike PWM (the drop only ever
+// lowers the current); s_holdTries = failed writes so far (three at most).
+// Scheduled only by fireNoteOnNow; cancelled by every OFF attempt
+// (tryChannelOff), a manual strike, a new strike and allKeysOff().
+static uint32_t s_holdAt[8][12]     = {{0}};
+static uint32_t s_holdAnchor[8][12] = {{0}};
+static uint16_t s_holdFrom[8][12]   = {{0}};
+static uint8_t  s_holdTries[8][12]  = {{0}};
+static const uint8_t kHoldDropTries = 3;
+
+static inline void cancelHoldDrop(int board_idx, uint8_t semitone) {
+    s_holdAt[board_idx][semitone]    = 0;
+    s_holdTries[board_idx][semitone] = 0;
+}
+
 // Consecutive tickAutoRelease passes that still had un-cleared OFF failures.
 // After a few, escalate to a bus-wide ALLCALL FULL_OFF as a last resort.
 static uint8_t s_offFailStreak = 0;
@@ -301,12 +319,32 @@ uint8_t step_keys_calibrated() {
     return k;
 }
 
-// The strike PWM for this note in step mode. Velocity, velmult and the master
-// volume pick one of N equal bands (no humanize); a note inside a tight flurry
-// (under half the burst gap since the last strike) goes up one band at most.
-// A calibrated key maps the band onto its own row; any other key spreads the
-// N steps over its floor..max with the velocity curve. *calibrated says which.
-static uint32_t stepPwmFor(uint8_t midi_note, uint8_t velocity, bool *calibrated) {
+// ---- Playing like a pianist (2.1.7; power_boards.h), all off by default ------
+bool     g_velSmooth   = false;
+uint16_t g_holdPwm     = 0;
+uint16_t g_holdAfterMs = DEFAULT_HOLD_AFTER_MS;
+
+// A note's place on its key's loudness row, before any flurry lift. The band is
+// 2.1.5's: velocity, velmult and the master volume cut into N equal bands (no
+// humanize). `pos` is where the strike lands on the row: the band mapped onto a
+// calibrated row (rounding to the nearest, as 2.1.5), or the band itself on a
+// key with no row; with velsmooth, the continuous position instead. One place
+// for both the strike (stepPwmFor) and the strike-delay compensation.
+struct StepPos {
+    uint8_t N;            // velsteps, 2..8
+    uint8_t n;            // points on this key's row: its calibration, else N
+    bool    calibrated;   // the key has a steptable row
+    int     band;         // 0..N-1
+    float   pos;          // 0..n-1
+};
+
+// A band (0..N-1) onto a row of n points, rounding to the nearest (2.1.5).
+static uint32_t bandToIndex(int band, uint8_t N, uint8_t n) {
+    const uint32_t i = ((uint32_t)band * 2u * (n - 1u) + (N - 1u)) / (2u * (N - 1u));
+    return i < n ? i : n - 1u;
+}
+
+static void stepPosition(uint8_t midi_note, uint8_t velocity, StepPos &p) {
     const uint8_t N = (g_velSteps > VEL_STEPS_MAX) ? VEL_STEPS_MAX : g_velSteps;   // >= 2 here
     float v = (float)velocity * g_velocityMult;
     if (g_masterVolume < 100) v = v * (float)g_masterVolume / 100.0f;
@@ -315,24 +353,64 @@ static uint32_t stepPwmFor(uint8_t midi_note, uint8_t velocity, bool *calibrated
     int band = (int)((v - 1.0f) * (float)N / 127.0f);
     if (band < 0) band = 0;
     if (band > N - 1) band = N - 1;
-    if (g_burstBoostPct > 0 && g_burstGapMs > 0 && s_lastFireMs != 0 &&
-        millis() - s_lastFireMs < g_burstGapMs / 2 && band < N - 1) {
-        band++;                                    // a flurry: one step, never more
-    }
-    *calibrated = false;
+    p.N = N;
+    p.band = band;
+    p.calibrated = false;
+    p.n = N;
     if (midi_note < 128) {
         const StepRow &r = g_stepTable[midi_note];
-        if (r.n >= 2 && r.n <= VEL_STEPS_MAX) {
-            *calibrated = true;
-            const uint32_t i = ((uint32_t)band * 2u * (r.n - 1u) + (N - 1u)) / (2u * (N - 1u));
-            return r.pwm[i < r.n ? i : r.n - 1u];
+        if (r.n >= 2 && r.n <= VEL_STEPS_MAX) { p.calibrated = true; p.n = r.n; }
+    }
+    if (g_velSmooth) p.pos = (v - 1.0f) / 126.0f * (float)(p.n - 1);
+    else             p.pos = p.calibrated ? (float)bandToIndex(band, N, p.n) : (float)band;
+}
+
+float step_row_position(uint8_t midi_note, uint8_t velocity) {
+    if (g_velSteps < 2) return 0.0f;
+    StepPos p;
+    stepPosition(midi_note, velocity, p);
+    return p.pos;
+}
+
+// The strike PWM for this note in step mode. A note inside a tight flurry
+// (under half the burst gap since the last strike) goes up one band at most
+// (velsmooth: one step's worth along the row). A calibrated key strikes on its
+// own row; any other key spreads the steps over its floor..max with the
+// velocity curve. *calibrated says which.
+static uint32_t stepPwmFor(uint8_t midi_note, uint8_t velocity, bool *calibrated) {
+    StepPos p;
+    stepPosition(midi_note, velocity, p);
+    const uint8_t N = p.N;
+    const bool flurry = g_burstBoostPct > 0 && g_burstGapMs > 0 && s_lastFireMs != 0 &&
+                        millis() - s_lastFireMs < g_burstGapMs / 2;
+    *calibrated = p.calibrated;
+    const StepRow *r = p.calibrated ? &g_stepTable[midi_note] : nullptr;
+    float t;   // 0..1 along min..max, for a key with no row
+    if (!g_velSmooth) {
+        // Snapping (2.1.5): the lift is a band, then the band is mapped.
+        int band = p.band;
+        if (flurry && band < N - 1) band++;        // a flurry: one step, never more
+        if (r) return r->pwm[bandToIndex(band, N, r->n)];
+        t = (float)band / (float)(N - 1);
+    } else {
+        // Smooth (2.1.7): the straight line between the two neighbouring points.
+        float x = p.pos;
+        const float last = (float)(p.n - 1);
+        if (flurry) x += last / (float)(N - 1);
+        if (x > last) x = last;
+        if (x < 0.0f) x = 0.0f;
+        if (r) {
+            const int i = (int)x;
+            if (i >= r->n - 1) return r->pwm[r->n - 1];
+            const float a = (float)r->pwm[i], b = (float)r->pwm[i + 1];
+            return (uint32_t)(a + (b - a) * (x - (float)i) + 0.5f);
         }
+        t = x / last;
     }
     uint16_t lo = g_minStrikePWM;
     if (g_minStrikePWMBlack > 0 && note_is_black(midi_note)) lo = g_minStrikePWMBlack;
     uint16_t hi = g_maxStrikePWM;
     if (hi < lo) hi = lo;
-    float t = (float)band / (float)(N - 1);
     if (g_velCurve != 1.0f) t = powf(t, g_velCurve);
     uint32_t pwm = lo + (uint32_t)((float)(hi - lo) * t + 0.5f);
     return pwm > hi ? hi : pwm;
@@ -476,6 +554,19 @@ static bool fireNoteOnNow(uint8_t midi_note, uint8_t velocity) {
     armOnAt(idx, semitone, now);        // arm auto-release watchdog — keeps the
                                         // older anchor if the coil is already ON
                                         // (see the s_onAt anchoring rule)
+    // Hold drop (2.1.7): a landed strike above holdpwm is lowered to it once,
+    // holdafter ms from now. A new strike always replaces the previous plan
+    // (a fast repeat gets a fresh drop); one at or below holdpwm, a failed
+    // write or Full Power leaves none.
+    if (wrote && !g_fullPowerMode && g_holdPwm > 0 && pwm > g_holdPwm) {
+        uint32_t at = now + g_holdAfterMs;
+        s_holdAt[idx][semitone]     = at ? at : 1;
+        s_holdAnchor[idx][semitone] = s_onAt[idx][semitone];
+        s_holdFrom[idx][semitone]   = (uint16_t)pwm;
+        s_holdTries[idx][semitone]  = 0;
+    } else {
+        cancelHoldDrop(idx, semitone);
+    }
     if (wrote) {
         s_needOff[idx][semitone] = false;   // fresh strike supersedes a prior failed-OFF
                                             // retry — otherwise the watchdog would
@@ -516,6 +607,7 @@ static bool tryChannelOff(int board_idx, uint8_t semitone) {
     if (board_idx < 0 || board_idx >= kNumPowerBoards) return false;
     auto& b = powerBoards[board_idx];
     if (!b.connected) return false;
+    cancelHoldDrop(board_idx, semitone);   // 2.1.7: an OFF attempt ends any hold drop
     bool ok = b.chip.setPWM(kKeyToChannel[semitone], 0);
     if (ok) {
         s_onAt[board_idx][semitone]   = 0;
@@ -861,6 +953,31 @@ void tickChipHealth() {
     }
 }
 
+// Hold drop (2.1.7): rewrite each due coil to g_holdPwm, once. Only onto a coil
+// still believed ON from the same energize (same s_onAt anchor), with no OFF
+// owed, on a board that answers, outside a firmware update, with Full Power
+// off and holdpwm still below the strike — anything else cancels the drop. The
+// write never touches s_onAt (the hold watchdog's anchor) and arms nothing. A
+// failed write is retried on the next ticks, kHoldDropTries in all.
+static void tickHoldDrop(uint32_t now) {
+    for (int i = 0; i < kNumPowerBoards; i++) {
+        auto& b = powerBoards[i];
+        for (uint8_t s = 0; s < 12; s++) {
+            if (s_holdAt[i][s] == 0 || (int32_t)(now - s_holdAt[i][s]) < 0) continue;
+            const bool ok = b.connected && !s_energizeInhibit && !g_fullPowerMode &&
+                            g_holdPwm > 0 && g_holdPwm < s_holdFrom[i][s] &&
+                            s_onAt[i][s] != 0 && s_onAt[i][s] == s_holdAnchor[i][s] &&
+                            !s_needOff[i][s];
+            if (!ok) { cancelHoldDrop(i, (uint8_t)s); continue; }
+            if (b.chip.setPWM(kKeyToChannel[s], g_holdPwm)) {
+                cancelHoldDrop(i, (uint8_t)s);                       // done: once per strike
+            } else if (++s_holdTries[i][s] >= kHoldDropTries) {
+                cancelHoldDrop(i, (uint8_t)s);                       // the coil stays at its strike level
+            }
+        }
+    }
+}
+
 // Drain deferred fires + their post-fire releases. Cheap — 128 cmp ops per
 // call. Designed to be called at the same cadence as tickAutoRelease (~100 Hz).
 void tickPendingFires() {
@@ -913,6 +1030,7 @@ void tickPendingFires() {
             kt.pendingReleaseMs = 0;
         }
     }
+    tickHoldDrop(now);   // 2.1.7: after this tick's releases, which cancel theirs
 }
 
 // Auto re-strike (tremolo sustain). While a note is held, re-hit it every
@@ -1090,6 +1208,9 @@ void allKeysOff() {
     // Clearing deferred timers is ALWAYS safe (they only ever energize):
     // without this, a queued pendingFire could re-energize a
     // solenoid moments after a panic/emergency-stop.
+    for (int i = 0; i < kNumPowerBoards; i++) {      // 2.1.7: no hold drop survives a stop
+        for (uint8_t s = 0; s < 12; s++) cancelHoldDrop(i, s);
+    }
     for (int n = 0; n < 128; n++) {
         s_keyTiming[n].pendingFireMs    = 0;
         s_keyTiming[n].pendingReleaseMs = 0;
@@ -1125,7 +1246,7 @@ bool energize_inhibited()          { return s_energizeInhibit; }
 bool coilsVerifiedOff() {
     for (int i = 0; i < kNumPowerBoards; i++) {
         for (uint8_t s = 0; s < 12; s++) {
-            if (s_onAt[i][s] != 0 || s_needOff[i][s]) return false;
+            if (s_onAt[i][s] != 0 || s_needOff[i][s] || s_holdAt[i][s] != 0) return false;
         }
     }
     for (int n = 0; n < 128; n++) {
@@ -1238,6 +1359,7 @@ bool manualFire(uint8_t board_idx, uint8_t channel, uint16_t pwm) {
         tryChannelOff(board_idx, semitone);
         return true;
     }
+    cancelHoldDrop(board_idx, (uint8_t)semitone);      // 2.1.7: no hold drop on a manual strike
     bool wrote = b.chip.setPWM(channel, pwm);
     armOnAt(board_idx, (uint8_t)semitone, millis());   // arm watchdog (anchor kept if already ON)
     if (wrote) s_needOff[board_idx][semitone] = false; // a LANDED energize supersedes any

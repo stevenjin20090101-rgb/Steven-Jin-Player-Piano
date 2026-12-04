@@ -60,6 +60,24 @@ And the power-board health tick (SAFETY.md rule 5, [`docs/SMART_PLUG.md`](../../
   the 1 s re-probe tries a verified all-off while it is gone and brings it
   back, verified all off, within 1.1 s of it answering again.
 
+Playing like a pianist (2.1.7, all off by default). The strike-delay line
+[`src/strike_comp.cpp`](../../src/strike_comp.cpp) is compiled in too, and `comp_tick()` runs every
+simulated millisecond, after the safety ticks, as in `loop()`:
+
+- `smooth` — `velsmooth`: `velsmooth 0` strikes exactly as 2.1.6 for every velocity in four set-ups
+  (checked against the 2.1.6 formula written out in `sim.cpp`); with it on, a calibrated row's
+  endpoints, a monotonic line between its points, no per-key force on a row, the flurry's half
+  point, and the smooth curve plus per-key force on a key with no row.
+- `comp` — `strikecomp`: a soft and a loud note sent together strike D apart and keep their
+  lengths; same-key fast repeats in both orders keep off before on; `strikecomp 0`, no rows and
+  `strikebypass 1` pass straight through (and bypass off defers again); a full pool sends a NoteOn
+  and a NoteOff at once; a flush then `allKeysOff()` leaves every coil verified off; turning it off
+  mid-flight dispatches what waits on the next pass.
+- `holddrop` — `holdpwm`/`holdafter`: one rewrite to `holdpwm` at +`holdafter`; none after a
+  release, with Full Power, at or below `holdpwm`, or while inhibited; a failing write tried three
+  times at most (the simulator can fail non-zero writes too); the hold watchdog still cuts at the
+  ceiling from the first strike; a fast repeat gets a fresh drop.
+
 Every scenario also asks `coilsVerifiedOff()` on every simulated millisecond
 (inside the sweep too, where no safety tick runs) and fails if it ever says
 "all off" while a simulated channel is on.

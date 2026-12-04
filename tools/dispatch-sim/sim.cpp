@@ -19,12 +19,15 @@
 // sweep scenario checks the bring-up sweep against rule 3: armed strikes,
 // verified releases, failed OFFs retried. health_reprobe checks the health tick
 // against rule 5 with a chip that stops answering (docs/SMART_PLUG.md).
+// 2.1.7: smooth (velsmooth), comp (the strike-delay line, src/strike_comp.cpp,
+// ticked every simulated ms as loop() does) and holddrop (holdpwm/holdafter).
 //
 //   make check          run every scenario, fail on any ceiling violation
 //   SIM_VERBOSE=1 ./sim grace     print the event/coil timeline of one scenario
 //
 // See docs/SAFETY.md. Add a scenario whenever you touch the dispatch path.
 #include "power_boards.h"
+#include "strike_comp.h"
 #include "config.h"
 #include <vector>
 #include <string>
@@ -61,6 +64,8 @@ static SimChip* chipFor(uint8_t a) { for (int i = 0; i < g_nChips; i++) if (g_ch
 // or in the second window (the sweep scenario needs two: the sweep runs in one call).
 static uint32_t g_failOffFrom = 1, g_failOffTo = 0;
 static uint32_t g_failOff2From = 1, g_failOff2To = 0;
+// 2.1.7: a window in which every NON-zero write fails (the hold drop's retries).
+static uint32_t g_failOnFrom = 1, g_failOnTo = 0;
 static bool offWriteFails() {
     return (g_now >= g_failOffFrom && g_now < g_failOffTo) || (g_now >= g_failOff2From && g_now < g_failOff2To);
 }
@@ -100,6 +105,7 @@ bool PCA9685::begin() {
 bool PCA9685::isConnected() { return !deadChip(_addr); }
 bool PCA9685::setPWM(uint8_t channel, uint16_t value) {
     if (value != 0) g_nonZeroWrites++;
+    if (value != 0 && g_now >= g_failOnFrom && g_now < g_failOnTo) { g_i2cFailCount++; return false; }
     SimChip* c = chipFor(_addr); if (!c || channel >= 16) return false;
     if (deadChip(_addr)) { g_i2cFailCount++; return false; }
     if (value == 0 && offWriteFails()) { g_i2cFailCount++; return false; }   // failed OFF: coil stays as it was
@@ -126,6 +132,7 @@ static void advanceTo(uint32_t t) {
     while (g_now < t) {
         g_now++;
         if (g_now % 10 == 0) ticks();
+        comp_tick(g_now);          // every loop() pass, after the safety ticks (2.1.7; no-op when empty)
         checkVerifiedOffClaim();
     }
 }
@@ -548,6 +555,306 @@ static int scenarioBoardAddr() {
     return hookResult("boardaddr", "moved only when idle  notes follow to 0x4D  clashes + reserved refused with a reason  default clears  refused during update");
 }
 
+// ---- 2.1.7: playing like a pianist ------------------------------------------
+// The 2.1.6 step strike, written out again here, for a note with no flurry: the
+// proof that velsmooth 0 is unchanged.
+static uint16_t ref216(uint8_t note, uint8_t vel) {
+    const uint8_t N = g_velSteps;
+    float v = (float)vel * g_velocityMult;
+    if (g_masterVolume < 100) v = v * (float)g_masterVolume / 100.0f;
+    if (v > 127.0f) v = 127.0f;
+    if (v < 1.0f) v = 1.0f;
+    int band = (int)((v - 1.0f) * (float)N / 127.0f);
+    if (band < 0) band = 0;
+    if (band > N - 1) band = N - 1;
+    uint32_t pwm;
+    const StepRow &r = g_stepTable[note];
+    if (r.n >= 2) {
+        const uint32_t i = ((uint32_t)band * 2u * (r.n - 1u) + (N - 1u)) / (2u * (N - 1u));
+        pwm = r.pwm[i < r.n ? i : r.n - 1u];
+    } else {
+        uint16_t lo = g_minStrikePWM;
+        if (g_minStrikePWMBlack > 0 && note_is_black(note)) lo = g_minStrikePWMBlack;
+        uint16_t hi = g_maxStrikePWM; if (hi < lo) hi = lo;
+        float t = (float)band / (float)(N - 1);
+        if (g_velCurve != 1.0f) t = powf(t, g_velCurve);
+        pwm = lo + (uint32_t)((float)(hi - lo) * t + 0.5f);
+        if (pwm > hi) pwm = hi;
+        uint32_t scaled = (uint32_t)((float)pwm * g_keyForceMult[note] + 0.5f);
+        pwm = scaled > 4095 ? 4095 : scaled;
+    }
+    return pwm >= 4095 ? 4096 : (uint16_t)pwm;
+}
+// Strike, read, release: 200 ms apart (no gap, no flurry with burstboost 0).
+static uint16_t probeKey(uint32_t &t, uint8_t note, uint8_t vel) {
+    const int ch = (note == 61) ? 15 : 0;            // 60 -> ch 0, 61 (C#4) -> ch 15
+    at(t); dispatchNoteOn(note, vel);
+    at(t + 1); uint16_t v = chipFor(0x43)->ch[ch];
+    at(t + 100); dispatchNoteOff(note);
+    t += 200;
+    return v;
+}
+static void setupSteps(uint8_t N) {
+    g_fullPowerMode = false; g_velSteps = N; g_velCurve = 1.0f;
+    g_minStrikePWM = 1000; g_maxStrikePWM = 3000; g_minStrikePWMBlack = 0;
+    g_humanizeVel = 0; g_humanizeMs = 0; g_burstBoostPct = 0; g_masterVolume = 100; g_velocityMult = 1.0f;
+}
+
+// velsmooth: endpoints, monotonic, per-key force, uncalibrated key, flurry, and
+// velsmooth 0 equal to the 2.1.6 strike for every velocity in four set-ups.
+static int scenarioSmooth() {
+    setupSteps(5);
+    uint32_t t = 0;
+    int diffs = 0;
+    auto same216 = [&](uint8_t note) {
+        for (int v = 1; v <= 127; v++) if (probeKey(t, note, (uint8_t)v) != ref216(note, (uint8_t)v)) diffs++;
+    };
+    g_velCurve = 1.6f;                     same216(60);   // no row, the stock curve
+    g_keyForceMult[60] = 1.2f;             same216(60);   // per-key force
+    g_keyForceMult[60] = 1.0f;
+    g_masterVolume = 60; g_velocityMult = 1.3f; g_minStrikePWMBlack = 1400;
+    same216(61);                                          // a black key, volume, velmult
+    g_masterVolume = 100; g_velocityMult = 1.0f; g_minStrikePWMBlack = 0;
+    g_stepTable[60].n = 3; g_stepTable[60].pwm[0] = 1200; g_stepTable[60].pwm[1] = 1700; g_stepTable[60].pwm[2] = 2600;
+    same216(60);                                          // a calibrated row
+    expect(diffs == 0, "velsmooth 0: every velocity strikes exactly as 2.1.6 (4 set-ups x 127)");
+
+    g_velSmooth = true; g_velCurve = 1.0f;
+    expect(probeKey(t, 60, 1) == 1200,   "smooth, calibrated: velocity 1 = the row's first point");
+    expect(probeKey(t, 60, 127) == 2600, "smooth, calibrated: velocity 127 = the row's last point");
+    expect(probeKey(t, 60, 64) == 1700,  "smooth, calibrated: velocity 64 = the middle point (x = 1.0)");
+    expect(probeKey(t, 60, 32) == (uint16_t)(1200 + 500 * (31.0f / 126.0f * 2.0f) + 0.5f), "smooth, calibrated: between two points on the line");
+    uint16_t prev = 0; bool mono = true; int distinct = 0;
+    for (int v = 1; v <= 127; v++) {
+        const uint16_t p = probeKey(t, 60, (uint8_t)v);
+        if (p < prev) mono = false;
+        if (p != prev) distinct++;
+        prev = p;
+    }
+    expect(mono, "smooth, calibrated: monotonic over 1..127");
+    expect(distinct > 50, "smooth, calibrated: no longer three steps");
+    g_keyForceMult[60] = 1.5f;
+    expect(probeKey(t, 60, 64) == 1700, "smooth, calibrated: per-key force not applied");
+    g_keyForceMult[60] = 1.0f;
+    g_humanizeVel = 20;
+    bool sameEach = true;
+    for (int i = 0; i < 5; i++) sameEach &= probeKey(t, 60, 90) == probeKey(t, 60, 90);
+    expect(sameEach, "smooth: humanvel still ignored");
+    g_humanizeVel = 0;
+    // A flurry adds one step's worth: (n - 1) / (N - 1) = 0.5 along a 3-point row.
+    g_burstBoostPct = 60; g_burstGapMs = 110;
+    at(t); dispatchNoteOn(62, 100);
+    at(t + 20); dispatchNoteOn(60, 1);
+    at(t + 21); const uint16_t fl = chipFor(0x43)->ch[0];
+    at(t + 120); dispatchNoteOff(60); dispatchNoteOff(62);
+    t += 300;
+    expect(fl == 1450, "smooth, calibrated: a flurry lifts velocity 1 by half a point (1200 -> 1450)");
+    g_burstBoostPct = 0;
+    // No row: the smooth curve over min..max with velcurve, then per-key force.
+    g_stepTable[60].n = 0;
+    expect(probeKey(t, 60, 1) == 1000 && probeKey(t, 60, 127) == 3000 && probeKey(t, 60, 64) == 2000,
+           "smooth, no row: 1000 / 2000 / 3000 at velocity 1 / 64 / 127 (curve 1.0)");
+    g_velCurve = 2.0f;
+    expect(probeKey(t, 60, 64) == 1500, "smooth, no row: velcurve 2.0 bends velocity 64 to a quarter");
+    g_velCurve = 1.0f; g_keyForceMult[60] = 1.5f;
+    expect(probeKey(t, 60, 1) == 1500, "smooth, no row: per-key force applied (1000 x 1.5)");
+    g_keyForceMult[60] = 1.0f;
+    // Back to 0: the 2.1.6 strike again.
+    g_velSmooth = false;
+    g_stepTable[60].n = 3;
+    diffs = 0; same216(60);
+    expect(diffs == 0, "velsmooth back to 0: 2.1.6 again");
+    at(t + 500);
+    expect(!anyChannelOn() && coilsVerifiedOff(), "all off, verified");
+    return hookResult("smooth", "velsmooth 0 = 2.1.6 (508 strikes)  row endpoints 1200/2600  monotonic  no per-key force on a row  flurry +0.5 point  no-row curve + per-key force");
+}
+
+// The strike-delay line (src/strike_comp.cpp). Note 60 = board 3 ch 0, 62 = ch 1.
+static uint32_t onAtRel(int ch) { return chipFor(0x43)->onSince[ch] - T0; }
+static int scenarioComp() {
+    setupSteps(4);
+    g_isoGapMs = DEFAULT_ISO_GAP_MS; g_minStrikeMs = DEFAULT_MIN_STRIKE_MS;
+    const uint16_t row[4] = {1000, 1500, 2000, 2500};
+    const uint8_t d60[4] = {62, 48, 39, 31}, d62[4] = {60, 45, 35, 30};
+    for (int i = 0; i < 4; i++) {
+        g_stepTable[60].pwm[i] = row[i]; g_stepTable[62].pwm[i] = row[i];
+        g_stepDelay[60].ms[i] = d60[i]; g_stepDelay[62].ms[i] = d62[i];
+    }
+    g_stepTable[60].n = g_stepTable[62].n = 4; g_stepTableGen++;
+    g_stepDelay[60].n = g_stepDelay[62].n = 4; g_stepDelayGen++;
+    auto sub = [](bool on, uint8_t note, uint8_t vel) { comp_submit(on, note, vel, g_now); };
+    g_strikeComp = true;
+    expect(comp_in_force() && comp_lag_in_force() == 62, "in force, L = 62 (the largest delay)");
+    expect(comp_defer_ms(60, 1) == 0 && comp_defer_ms(62, 127) == 32 && comp_defer_ms(64, 100) == 31,
+           "defer = L - D: soft C4 0, loud D4 32, a key with no delays L/2 = 31");
+
+    // (a) A soft and a loud note sent together: struck D apart, released the same amount later.
+    at(0);   sub(true, 60, 1); sub(true, 62, 127);
+    at(100); const uint32_t on60 = onAtRel(0), on62 = onAtRel(1);
+    at(300); sub(false, 60, 0); sub(false, 62, 0);
+    at(500);
+    const uint32_t len60 = offAtRel(0) - on60, len62 = offAtRel(1) - on62;
+    expect(on60 == 0 && on62 - on60 == 32, "soft and loud sent together strike D apart (62 - 30 = 32 ms); the soft one at once");
+    expect(len60 == 300 && len62 == 300, "both released the same lag later: lengths kept (300 ms)");
+
+    // (b) Same-key fast repeats, both orders: the off always reaches the dispatcher before the next on.
+    int s0 = chipFor(0x43)->strikes[0];
+    at(1000); sub(true, 60, 127);       // defer 31
+    at(1020); sub(false, 60, 0);        // defer 31 -> due 1051
+    at(1040); sub(true, 60, 1);         // defer 0 -> due 1040, held behind 1051
+    at(1060); sub(false, 60, 0);
+    at(1600);
+    expect(chipFor(0x43)->strikes[0] - s0 == 2 && !chOn(0), "loud-then-soft fast repeat: two strikes, off before on");
+    s0 = chipFor(0x43)->strikes[0];
+    at(2000); sub(true, 60, 1);
+    at(2020); sub(false, 60, 0);
+    at(2040); sub(true, 60, 127);
+    at(2060); sub(false, 60, 0);
+    at(2600);
+    expect(chipFor(0x43)->strikes[0] - s0 == 2 && !chOn(0), "soft-then-loud fast repeat: two strikes, off before on");
+
+    // (c) Straight pass-through: strikecomp 0, no rows, strikebypass 1.
+    g_strikeComp = false;
+    at(3000); sub(true, 62, 127);
+    expect(chOn(1) && comp_waiting() == 0 && comp_lag_in_force() == 0, "strikecomp 0: dispatched at once");
+    at(3200); sub(false, 62, 0);
+    g_strikeComp = true;
+    StepDelayRow keep60 = g_stepDelay[60], keep62 = g_stepDelay[62];
+    step_delay_clear_all();
+    at(3400); sub(true, 62, 127);
+    expect(chOn(1) && comp_waiting() == 0 && !comp_in_force(), "no delay rows (L = 0): dispatched at once");
+    at(3600); sub(false, 62, 0);
+    g_stepDelay[60] = keep60; g_stepDelay[62] = keep62; g_stepDelayGen++;
+    g_strikeBypass = true;
+    at(3800); sub(true, 62, 127);
+    expect(chOn(1) && comp_waiting() == 0 && comp_lag_in_force() == 0, "strikebypass 1 (rows, strikecomp 1): dispatched at once, !strikelag 0");
+    at(3900); sub(false, 62, 0);
+    g_strikeBypass = false;
+    at(4100); sub(true, 62, 127);
+    expect(!chOn(1) && comp_waiting() == 1 && comp_lag_in_force() == 62, "strikebypass back to 0: the next note waits again");
+    at(4133); expect(chOn(1) && onAtRel(1) == 4132, "... and strikes 32 ms later");
+    at(4300); sub(false, 62, 0);
+
+    // (d) A full pool dispatches at once (a NoteOn, and a NoteOff with that key's own events first).
+    at(5000);
+    for (int k = 24; k <= 107; k++) { if (k == 60) continue; sub(true, (uint8_t)k, 127); sub(false, (uint8_t)k, 0); }
+    for (int k = 24; k <= 36; k++) { sub(true, (uint8_t)k, 127); sub(false, (uint8_t)k, 0); }
+    expect(comp_waiting() == COMP_POOL_SIZE, "192 events waiting: the pool is full");
+    sub(true, 60, 127);
+    expect(chOn(0) && comp_waiting() == COMP_POOL_SIZE, "full: a NoteOn goes at once");
+    const int s40 = chipFor(0x41)->strikes[2];          // key 40 = E2: board 1, ch 2
+    sub(false, 40, 0);
+    expect(comp_waiting() == COMP_POOL_SIZE - 2 && chipFor(0x41)->strikes[2] - s40 == 1,
+           "full: a NoteOff goes at once, after its key's own waiting on and off");
+    at(5300); sub(false, 60, 0);
+    at(6000);
+    expect(comp_waiting() == 0 && !anyChannelOn() && coilsVerifiedOff(), "the pool drained, every coil off, verified");
+
+    // (e) A stop: flush, then allKeysOff, with a struck note's off and another note's on waiting.
+    const int s62 = chipFor(0x43)->strikes[1];
+    at(7000); sub(true, 60, 127);       // strikes at +31
+    at(7035); sub(false, 60, 0); sub(true, 62, 127);
+    at(7040);
+    expect(chOn(0) && comp_waiting() == 2, "a struck note's release and a strike waiting");
+    comp_flush(); allKeysOff();
+    expect(comp_waiting() == 0 && !anyChannelOn() && coilsVerifiedOff(), "flush + allKeysOff: every coil verified off");
+    at(7600);
+    expect(!anyChannelOn() && chipFor(0x43)->strikes[1] == s62, "nothing struck after the stop");
+
+    // (f) strikecomp off mid-flight: what waits goes at once, in due order; new notes pass straight through.
+    const int s1 = chipFor(0x43)->strikes[1];
+    at(8000); sub(true, 62, 127);       // due 8032
+    at(8010); sub(false, 62, 0);        // due 8042
+    at(8015); g_strikeComp = false;
+    at(8016);
+    expect(comp_waiting() == 0 && chOn(1), "turned off: both dispatched on the next pass, on before off");
+    at(8300);
+    expect(!chOn(1) && chipFor(0x43)->strikes[1] - s1 == 1, "struck once and released");
+    sub(true, 60, 127);
+    expect(chOn(0) && comp_waiting() == 0, "then straight through");
+    at(8500); sub(false, 60, 0);
+
+    // velsmooth: D between two measured delays.
+    g_strikeComp = true;
+    expect(comp_defer_ms(60, 64) == 14, "snapped: velocity 64 -> step 1, D 48, defer 14");
+    g_velSmooth = true;
+    expect(comp_defer_ms(60, 64) == 18, "velsmooth: x = 1.5, D = 43.5 -> 44, defer 18");
+    g_velSmooth = false;
+    at(9000);
+    expect(!anyChannelOn() && coilsVerifiedOff() && comp_waiting() == 0, "all off, verified, nothing waiting");
+    char s[220];
+    snprintf(s, sizeof s, "L=62  together: soft +%u loud +%u (%u apart), lengths %u/%u  repeats keep off-before-on  pass-through x3  full pool at once  flush+allKeysOff verified  off mid-flight",
+             on60, on62, on62 - on60, len60, len62);
+    return hookResult("comp", s);
+}
+
+// holdpwm / holdafter: one rewrite down to holdpwm, holdafter ms after the strike.
+static int scenarioHoldDrop() {
+    setupSteps(5);
+    g_minStrikeMs = 40; g_isoGapMs = 0;                     // releases at once, for the "after release" case
+    g_holdPwm = 800; g_holdAfterMs = 80;
+    auto ch0 = []() { return chipFor(0x43)->ch[0]; };
+    int w;
+    // (a) The drop.
+    at(0); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(79);  expect(ch0() == 3000, "struck at 3000");
+    at(80);  expect(ch0() == 800, "+80: rewritten to holdpwm");
+    at(400); expect(ch0() == 800 && g_nonZeroWrites - w == 2, "once: two writes in all");
+    at(500); dispatchNoteOff(60);
+    at(510); expect(!chOn(0), "released");
+    // (b) After release: none.
+    at(1000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(1050); dispatchNoteOff(60);
+    at(1200); expect(!chOn(0) && g_nonZeroWrites - w == 1, "released at +50: no drop");
+    // (c) Full Power: none.
+    g_fullPowerMode = true;
+    at(2000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(2100); expect(ch0() == 4096 && g_nonZeroWrites - w == 1, "Full Power: no drop");
+    at(2200); dispatchNoteOff(60);
+    g_fullPowerMode = false;
+    // (d) A strike at or below holdpwm: none.
+    g_holdPwm = 1000;
+    at(3000); w = g_nonZeroWrites; dispatchNoteOn(60, 1);
+    at(3100); expect(ch0() == 1000 && g_nonZeroWrites - w == 1, "strike at holdpwm: no drop");
+    at(3200); dispatchNoteOff(60);
+    g_holdPwm = 800;
+    // (e) Inhibited: none.
+    at(4000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(4040); set_energize_inhibit(true);
+    at(4100); expect(ch0() == 3000 && g_nonZeroWrites - w == 1, "energize inhibited: no drop");
+    at(4150); dispatchNoteOff(60);
+    at(4160); expect(!chOn(0), "released while inhibited");
+    set_energize_inhibit(false);
+    // (f) A failed write: retried, three tries at most.
+    g_failOnFrom = T0 + 5075; g_failOnTo = T0 + 5200;
+    at(5000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(5300); expect(ch0() == 3000 && g_nonZeroWrites - w == 4, "every try fails: three tries, then it stays at 3000");
+    at(5400); dispatchNoteOff(60);
+    g_failOnFrom = T0 + 6075; g_failOnTo = T0 + 6085;
+    at(6000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(6095); expect(ch0() == 800 && g_nonZeroWrites - w == 3, "the first try fails, the second lands at +90");
+    at(6200); dispatchNoteOff(60);
+    // (g) The watchdog still cuts at the ceiling from the original anchor (a re-strike in between).
+    at(7000); dispatchNoteOn(60, 127);
+    at(7100); expect(ch0() == 800, "held: dropped");
+    at(8000); dispatchNoteOn(60, 127);   // NoteOn again, no NoteOff: re-written at 3000, a new drop
+    at(8100); expect(ch0() == 800, "the re-strike got its own drop");
+    at(9100); expect(!chOn(0) && offAtRel(0) == 9000, "cut at +2000 from the FIRST strike (hold ceiling)");
+    at(9500); dispatchNoteOff(60);
+    // (h) A fast repeat gets a fresh drop.
+    at(10000); dispatchNoteOn(60, 127);
+    at(10100); dispatchNoteOff(60);
+    at(10140); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(10219); expect(ch0() == 3000, "repeat struck at 3000");
+    at(10220); expect(ch0() == 800 && g_nonZeroWrites - w == 2, "the repeat's own drop at +80");
+    at(10300); dispatchNoteOff(60);
+    at(11000);
+    expect(!anyChannelOn() && coilsVerifiedOff(), "all off, verified");
+    const SimChip *c = chipFor(0x43);
+    expect(c->maxOn[0] <= g_maxHoldMs, "no coil past the hold ceiling");
+    return hookResult("holddrop", "one rewrite to 800 at +80  none: release / Full Power / at holdpwm / inhibited  3 tries max  watchdog at +2000 from first strike  fresh drop on repeat");
+}
+
 int main(int argc, char** argv) {
     std::string sc = argc > 1 ? argv[1] : "rapid";
     initPowerBoards();
@@ -598,6 +905,12 @@ int main(int argc, char** argv) {
         return scenarioCalstrike();
     } else if (sc == "boardaddr") {      // 2.1.6: a board at another address
         return scenarioBoardAddr();
+    } else if (sc == "smooth") {         // 2.1.7: velsmooth
+        return scenarioSmooth();
+    } else if (sc == "comp") {           // 2.1.7: strike-delay compensation
+        return scenarioComp();
+    } else if (sc == "holddrop") {       // 2.1.7: holdpwm / holdafter
+        return scenarioHoldDrop();
     } else if (sc == "health_reprobe") { // a board off the bus: offline at once, back within ~1 s
         return scenarioHealthReprobe();
     }

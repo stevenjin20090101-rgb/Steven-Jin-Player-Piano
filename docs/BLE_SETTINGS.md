@@ -141,6 +141,9 @@ Read-only facts are prefixed `!`. Exact list and order:
 !stepkeys=0..128                    (keys holding a calibration row)
 !boardaddrproto=1                   (boardaddr exists, from 2.1.6)
 !strays=<hex,hex,…>                 (addresses answering on the power bus that are no board, pedal or All Call; empty with none)
+!compproto=1                        (velsmooth, strikecomp, stepdelay, strikebypass, holdpwm and holdafter exist, from 2.1.7)
+!strikelag=<ms>                     (the strike-delay lag in force now; 0 when compensation is not in force)
+!delaykeys=0..128                   (keys holding a strike-delay row)
 leds=0|1
 ledmode=0..3
 ledbright=0..255
@@ -166,6 +169,11 @@ fullpower=0|1
 volume=0..100
 velcurve=0.40..3.00
 velsteps=0|2..8
+velsmooth=0|1
+strikecomp=0|1
+holdpwm=0|200..4095
+holdafter=20..500
+strikebypass=0|1
 velmult=0.10..5.00
 min=0..4095
 minblack=0..4095
@@ -343,6 +351,80 @@ The calibration itself is the app's (the tablet's microphone measures each `cals
 softest reliable strike and the point where it stops getting louder, picks the steps that are audibly distinct,
 writes one `steptable` per key, then `velsteps N`, `fullpower 0` and `save`.
 
+**Playing like a pianist (2.1.7)** (2026-12-04; `!compproto`, `!strikelag` and `!delaykeys` follow `!strays`;
+`velsmooth`, `strikecomp`, `holdpwm`, `holdafter` and `strikebypass` follow `velsteps` in `dump`). Steven: "make it
+sound like a real pianist", "optimize the softness of each key". Three switches, **all off by default**: with every
+one at its default 2.1.7 plays exactly as 2.1.6. Their numbers come from the solenoid bench
+(`tools/solenoid-bench/`). All are trusted-only on a claimed piano, like every write.
+
+*Smooth loudness through the measured points* — `velsmooth 0|1`, saved (NVS `velSmooth`). Does something only with
+`fullpower=0` and `velsteps` N of 2..8. A key with a `steptable` row of n points no longer snaps to a step:
+velocity × `velmult` × `volume`/100 (clamped 1..127) gives a position x = (v − 1) / 126 × (n − 1) along the row,
+and the PWM is the straight line between the two neighbouring row values. Velocity 1 strikes the row's first PWM,
+127 its last, and it never goes down as velocity goes up. A flurry (as for the steps) adds (n − 1) / (N − 1) to x,
+capped at the last point. Per-key force is still not applied on a key with a row. A key with no row maps
+continuously over `min` (or `minblack`)..`max` with `velcurve`, then its per-key force, as `velsteps 0` does.
+`humanvel` stays ignored. `velsmooth 0` is the 2.1.5 steps exactly. Replies
+`  velsmooth = 1: loudness slides between a key's steps` / `  velsmooth = 0: every note snaps to a step`, with
+` (shows with fullpower 0 and velsteps 2..8)` added when it cannot act yet. Refusal: `  velsmooth out of range (0 or 1)`.
+
+*Every note sounds on time* — `strikecomp 0|1`, saved (NVS `strikeComp`), and `stepdelay`. A soft strike moves the
+hammer slower, so it sounds later than a loud one. As real reproducing pianos do, every note is delayed by one fixed
+lag L minus that note's own strike delay D, so notes sent together reach the strings together.
+
+- `stepdelay <note> <d1> … <dN>` — that key's strike delay in ms (0..250) at each of its `steptable` PWMs, in the
+  same order; N must equal the key's row length, and the key must have a row. `stepdelay <note>` prints it
+  (`  stepdelay 60: 62 48 39 31`, or `  stepdelay 60: none`); `stepdelay <note> clear` (`  stepdelay 60 cleared`);
+  `stepdelay clear` (`  stepdelay cleared: no key has strike delays`). Set:
+  `  stepdelay 60 = 4 delays (saved by save or the auto-save)`. Setting or clearing a key's `steptable` row (or
+  `steptable clear`) clears its delays. Saved by `save` or the 30 s auto-save (NVS blob `stepDly`). Refusals:
+  `  usage: stepdelay <note> [d1..dN 0..250, one per step | clear] | stepdelay clear` and
+  `  stepdelay refused: key <n> has no steptable row of that length`.
+- **The lag** L is the largest delay in any key's row, capped at 150 ms (0 with no rows). Compensation is **in
+  force** when `strikecomp=1`, `fullpower=0`, `velsteps` 2..8, L > 0 and `strikebypass=0`. `!strikelag` is L while
+  in force, else 0; `!delaykeys` counts the keys with a delay row.
+- In force, a NoteOn waits L − D, where D is the key's delay at the step the strike will use (between two steps
+  with `velsmooth=1`, before any flurry lift); a key with no delay row waits L / 2. Its NoteOff waits what its NoteOn
+  waited, so every note keeps its length. Per key the order never changes: an off always reaches the dispatcher
+  before the next on of that key. Bluetooth notes, touch keys and the console's `note` all go through it.
+- It is a delay line in front of the dispatcher: the hold watchdog, the minimum strike, the retrigger gap, the
+  update lock-out and every other rule apply to a note as it leaves it. Up to 192 events wait at once; with the
+  line full an event goes at once (a release is never held back). Every stop (`off`, `panic`, CC 120/121/123, the
+  Bluetooth disconnect, an update, `restart`, `i2cwave stop`) drops what waits along with the coils; at an `i2cwave`
+  start the waiting releases are sent first and the waiting strikes dropped.
+- Replies: `  strikecomp = 1: every note waits 62 ms less its strike delay`, or
+  `  strikecomp = 1 (not in force: needs fullpower 0, velsteps 2..8 and a stepdelay row)` (`; strikebypass is 1`
+  added while bypassed); `  strikecomp = 0: every note goes at once`. Refusal: `  strikecomp out of range (0 or 1)`.
+  Turning it off sends whatever waits to the dispatcher at once, in order; new notes then pass straight through.
+- With compensation in force the reactive strip lights when the sound lands, the lag L after the note arrives
+  (a key-up's fade waits the same); at a stop the waiting key-ups are applied and the waiting key-downs dropped.
+
+*Playing live* — `strikebypass 0|1`, **live only**, like `ledrest`: never saved (not by `save`, not by the
+auto-save), 0 at boot. While someone plays the piano live (the tablet's Keys tab, a MIDI keyboard) the lag would be
+felt, so the app sends 1: compensation is not in force (`!strikelag=0`), new notes pass straight through, and
+whatever waits goes at once, in order. `strikecomp` itself is untouched: at 0 compensation resumes for new notes.
+Set over Bluetooth it **ends with the link that set it** (that connection drops: back to 0); set over USB it lasts
+until a restart or `strikebypass 0`. The last writer owns it. Only `0` and `1` are accepted. Replies
+`  strike bypass = 1 (live only, never saved; ends with this Bluetooth link)` (`until a restart` over USB);
+refusal `  usage: strikebypass 0|1`.
+
+*Less current once the key is down* — `holdpwm 0|200..4095` (0 = off, the default) and `holdafter 20..500` (ms,
+default 80), both saved (NVS `holdPwm`, `holdAfter`). With `fullpower=0` and `holdpwm` above 0, a note struck above
+`holdpwm` is rewritten to `holdpwm` once, `holdafter` ms after its strike, if it is still on. It never moves the hold
+watchdog's anchor or any ceiling (the 2 s / 4 s limit counts from the strike, unchanged), is skipped during an
+update, and is cancelled by anything that turns the coil off or strikes it again (a new strike gets its own drop).
+Not applied to `fire`, `rawnote`, `calstrike` or the sweep. A failed write is retried on the next ticks, three
+tries at most; then the coil simply stays at its strike level. Replies
+`  holdpwm = 900: a key struck harder drops to it 80 ms after the strike` (` (shows once fullpower is 0)` added
+under Full Power), `  holdpwm = 0: a struck key stays at its strike level`, `  holdafter = 80 ms` (` (holdpwm is 0:
+no drop)` added while off). Refusals `  holdpwm out of range (0 or 200..4095)`, `  holdafter out of range
+(20..500 ms)`. **Keep it off until the bench has watched `!i2cfails` with it on**: it adds one bus write per note —
+the same count as the release cushion removed in 2.1.4 after it crashed the keys. This is not that (it acts while
+the note is held, not after the release), but the bus load is the same, so it stays off until measured.
+
+`status` adds two lines: `  pianist (2.1.7): velsmooth=… strikecomp=… lag=… ms in force (rows give …, … keys)
+waiting=…` and `  hold drop: …`.
+
 **`get <name>`** prints the single `name=value` line for any name in the list above
 (including the `!` facts), or `  unknown setting` for anything else. The name may be given
 with or without its `!`; a fact is always answered as `!name=value` (`get fw` and
@@ -366,9 +448,10 @@ else is refused). Allowed over NUS: `name value` for every tunable in `dump` exc
 `keyforce_white` / `keyforce_black`; `minwhite` (the same variable as `min`); and the
 commands `status`, `dump`, `get`, `help`, `?`, `off`, `broadcast`, `panic`, `save`,
 `ledtest`, `testmin`, `testmax`, `note`, `restart` (from 2.1.1), `steptable` and `calstrike`
-(from 2.1.5), and the presets `soft`, `cinematic`, `expressive`, `snappy`. A line's command is its
+(from 2.1.5), `stepdelay` (from 2.1.7), and the presets `soft`, `cinematic`, `expressive`, `snappy`. A line's command is its
 first word, compared exactly. The tunables added since 2.1.2 (`ledcolor`, `ledtint`, `ledfade`,
-`ledambient`, `ledrest`, `velsteps`) are in `dump`, so they are allowed with the rest. `softrelease`,
+`ledambient`, `ledrest`, `velsteps`, and from 2.1.7 `velsmooth`, `strikecomp`, `holdpwm`, `holdafter`,
+`strikebypass`) are in `dump`, so they are allowed with the rest. `softrelease`,
 `releasepwm` and `releasems` (removed in 2.1.4) stay allowed only so they answer `  unknown — …`
 rather than this refusal. The list in code is `kAllowed` in `src/ble_console.cpp`.
 

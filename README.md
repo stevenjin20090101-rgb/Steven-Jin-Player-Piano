@@ -122,6 +122,7 @@ The same commands reach the piano over Bluetooth from the app, limited there to 
 | `fullpower 0\|1` | Max-force no-PWM mode (stock OFF from 2.1.5: the loudness steps below) |
 | `boardaddr [<b> <hex>\|default]` | A board whose address switch is stuck answers elsewhere, on this piano only (`!strays` lists candidates) — 2.1.6, [BLE_SETTINGS.md](docs/BLE_SETTINGS.md) |
 | `velsteps 0\|2..8` `steptable <n> [p1..pN\|clear]` `calstrike <n> <pwm>` | Loudness snaps to N distinct steps (stock 5); a key's calibrated step PWMs; the listening calibration's strike — 2.1.5, [BLE_SETTINGS.md](docs/BLE_SETTINGS.md) |
+| `velsmooth 0\|1` `strikecomp 0\|1` `stepdelay <n> [d1..dN\|clear]` `strikebypass 0\|1` `holdpwm 0\|200..4095` `holdafter <20..500>` | Playing like a pianist, all off by default: loudness slides between a key's steps; every note delayed by a lag less its strike delay so all sound on time (bypassed while playing live, never saved); a struck coil lowered to a holding PWM — 2.1.7, [BLE_SETTINGS.md](docs/BLE_SETTINGS.md) |
 | `freq <24..1526>` | PCA9685 PWM carrier (hum pitch) |
 | `hold <ms>` | Safety auto-release timeout (hard-capped at 4000 ms) |
 | `leds 0\|1` / `keyviz 0\|1` / `dimsecs <s>` | LED strip / key highlight / idle dim |

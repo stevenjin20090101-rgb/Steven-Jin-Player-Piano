@@ -35,6 +35,7 @@
 #include "config.h"
 #include "ui.h"
 #include "power_boards.h"
+#include "strike_comp.h"
 #include "settings.h"
 #include "pedal.h"
 #include "fw_info.h"
@@ -287,6 +288,38 @@ static void ledRestCheckLink() {
     s_ledRest    = false;
     s_ledRestBle = false;
     Serial.println("[led] ledrest 0: the Bluetooth link that set it has gone");
+}
+
+// ---- Playing live: strikebypass (2.1.7) ------------------------------------
+// While someone plays the piano live (the tablet's Keys tab, a MIDI keyboard)
+// the strike-delay compensation's lag would be felt, so the app sends
+// `strikebypass 1`: compensation is not in force (strike_comp.h), and whatever
+// waits in the delay line goes at once. `strikecomp` itself is untouched, so
+// at 0 compensation resumes for new notes. Live only, like ledrest: never
+// saved, 0 at boot; set over Bluetooth it ends with the link that set it, set
+// over USB it lasts until a restart or `strikebypass 0`. The last writer owns
+// it. The flag itself is g_strikeBypass (strike_comp.cpp). Loop task only.
+static bool     s_strikeBypassBle  = false;   // set over Bluetooth: ends with that link
+static uint16_t s_strikeBypassConn = 0xFFFF;
+static uint16_t s_strikeBypassGen  = 0;
+
+static void strikeBypassSet(bool on, ConsoleSource source) {
+    g_strikeBypass = on;
+    uint16_t conn = 0xFFFF, gen = 0;
+    s_strikeBypassBle  = (source == SRC_BLE) && ble_lock_asker(&conn, &gen);
+    s_strikeBypassConn = conn;
+    s_strikeBypassGen  = gen;
+    if (on) comp_tick(millis());   // what waits goes now, in due order (see comp_tick)
+}
+
+// The link that set strikebypass has gone (or the line came from a writer
+// already gone): back to 0, compensation for new notes. Every loop pass.
+static void strikeBypassCheckLink() {
+    if (!g_strikeBypass || !s_strikeBypassBle) return;
+    if (s_strikeBypassGen != 0 && ble_lock_conn_gen(s_strikeBypassConn) == s_strikeBypassGen) return;
+    g_strikeBypass    = false;
+    s_strikeBypassBle = false;
+    Serial.println("[comp] strikebypass 0: the Bluetooth link that set it has gone");
 }
 
 static uint8_t restLevelAt(uint32_t now) {
@@ -911,6 +944,87 @@ static volatile bool g_status_dirty = false;
 // serial-driven song must keep the screen awake too).
 static uint32_t s_lastNoteActivityMs = 0;
 
+// ---- Reactive LEDs, in step with the sound (2.1.7) --------------------------
+// One note's reaction on the reactive strip: key down lights the key's LED
+// (and its glow) and holds it, key up lets it fade. Nothing in Reactive mode
+// off or with the strip off.
+static void ledReactTo(bool on, uint8_t note, uint8_t velocity) {
+    if (!(g_ledsEnabled && appState.ledMode == LED_MODE_NOTE_REACTIVE)) return;
+    int idx = noteToLed(note);
+    int n   = ledUsable();          // stay within the keyed LEDs (dark tail)
+    int g   = appState.ledGlow;
+    if (on) {
+        CRGB col = reactiveColorFor(note, velocity);
+        // Peak brightness: full, or scaled by velocity if enabled.
+        uint8_t peak = appState.ledVelBright
+                       ? (uint8_t)map(velocity, 1, 127, 60, 255) : 255;
+        for (int d = -g; d <= g; d++) {       // center + glow neighbours
+            int j = idx + d;
+            if (j < 0 || j >= n) continue;
+            // Linear falloff from the center; brighter note wins overlaps.
+            uint8_t h = (g == 0) ? peak
+                        : (uint8_t)((int)peak * (g + 1 - abs(d)) / (g + 1));
+            if (h > noteHeat[j]) { noteHeat[j] = h; noteColor[j] = col; }
+            if (ledHeld[j] < 255) ledHeld[j]++;   // key down → sustain
+        }
+    } else {
+        for (int d = -g; d <= g; d++) {       // key up → allow it to fade
+            int j = idx + d;
+            if (j < 0 || j >= n) continue;
+            if (ledHeld[j] > 0) ledHeld[j]--;
+        }
+    }
+    s_ledReactiveDirty = true;    // ask the loop to push a frame ASAP
+}
+
+// With strike compensation in force (strike_comp.h) a note sounds the lag L
+// after it arrives, so its light waits L too: a FIFO of reactions, each with
+// its due time, never earlier than the one before (order kept even if L
+// changes). Not in force and nothing waiting: at once, as before 2.1.7. The
+// colour is worked out when the reaction is applied. Loop task only.
+struct LedReaction { uint32_t due; uint8_t on; uint8_t note; uint8_t velocity; };
+static constexpr int kLedDelaySize = 256;
+static LedReaction s_ledDelay[kLedDelaySize];
+static uint16_t    s_ledDelayHead = 0, s_ledDelayCount = 0;
+static uint32_t    s_ledDelayLastDue = 0;
+
+static void ledReactLater(bool on, uint8_t note, uint8_t velocity, uint32_t now) {
+    const uint32_t L = comp_lag_in_force();
+    if (L == 0 && s_ledDelayCount == 0) { ledReactTo(on, note, velocity); return; }
+    if (s_ledDelayCount == kLedDelaySize) {   // full: the oldest goes now (a key-up is never dropped)
+        const LedReaction &o = s_ledDelay[s_ledDelayHead];
+        ledReactTo(o.on != 0, o.note, o.velocity);
+        s_ledDelayHead = (s_ledDelayHead + 1) % kLedDelaySize;
+        s_ledDelayCount--;
+    }
+    uint32_t due = now + L;
+    if (s_ledDelayCount > 0 && (int32_t)(due - s_ledDelayLastDue) < 0) due = s_ledDelayLastDue;
+    s_ledDelay[(s_ledDelayHead + s_ledDelayCount) % kLedDelaySize] = { due, (uint8_t)on, note, velocity };
+    s_ledDelayCount++;
+    s_ledDelayLastDue = due;
+}
+
+// Every loop pass, right after comp_tick(): the reactions whose time has come.
+static void ledDelayTick(uint32_t now) {
+    while (s_ledDelayCount > 0 && (int32_t)(now - s_ledDelay[s_ledDelayHead].due) >= 0) {
+        const LedReaction &r = s_ledDelay[s_ledDelayHead];
+        ledReactTo(r.on != 0, r.note, r.velocity);
+        s_ledDelayHead = (s_ledDelayHead + 1) % kLedDelaySize;
+        s_ledDelayCount--;
+    }
+}
+
+// Next to every comp_flush(): the waiting key-ups now, the key-downs dropped,
+// so no light is left held.
+static void ledDelayFlush() {
+    while (s_ledDelayCount > 0) {
+        const LedReaction &r = s_ledDelay[s_ledDelayHead];
+        if (!r.on) ledReactTo(false, r.note, r.velocity);
+        s_ledDelayHead = (s_ledDelayHead + 1) % kLedDelaySize;
+        s_ledDelayCount--;
+    }
+}
+
 // ---- Firmware update: stop and resume (docs/BLE_OTA.md §7) -----------------
 // Called by the update session (ble_ota.cpp) on the loop task. On the way in
 // the energize inhibit is already set and the note funnel already drops notes;
@@ -918,6 +1032,7 @@ static uint32_t s_lastNoteActivityMs = 0;
 void piano_stop_for_update() {
     if (i2c_wave_active()) i2c_wave_stop(Serial);   // the bus must be up before the stop below
     flushEventQueue();       // queued notes would only be refused now: drop them
+    comp_flush(); ledDelayFlush();            // ... and the strike-delay line's (allKeysOff releases the coils)
     allKeysOff();            // release every coil, wipe every deferred strike/release
     clearLedReactive();      // no sustained LEDs
     pedal_release();         // dampers down: the piano stops ringing
@@ -1046,6 +1161,12 @@ static void printHelp() {
         "    velsteps 0|2..8          loudness snaps to N fixed steps (0 = smooth curve)\n"
         "    steptable <n> [p1..pN|clear]  a key's calibrated step PWMs (rising); clear = all\n"
         "    calstrike <n> <pwm>      calibration: one strike at a raw PWM, 100 ms, then off\n"
+        "    velsmooth 0|1            1 = loudness slides between a key's steps (no snapping)\n"
+        "    strikecomp 0|1           1 = delay each note by lag - its strike delay: all sound on time\n"
+        "    stepdelay <n> [d1..dN|clear]  a key's strike delay (ms) per step; clear = all\n"
+        "    strikebypass 0|1         1 = no strike delay while playing live (never saved)\n"
+        "    holdpwm 0|200..4095      lower a struck coil to this PWM after holdafter ms (0 = off)\n"
+        "    holdafter <20..500>      ms after the strike for the holdpwm drop\n"
         "    boardaddr [<b> <hex>|default]  a board answers at another address (its switch is stuck)\n"
         "    humanvel <0..30>         random velocity scatter (stops machine-identical notes)\n"
         "    humantime <0..40>        random note-on scatter in ms (chord roll)\n"
@@ -1099,6 +1220,13 @@ static void printStatus() {
     else if (g_velSteps >= 2)  Console.printf("  loudness: %u fixed steps, %u keys calibrated (the rest use min..max)\n",
                                               (unsigned)g_velSteps, (unsigned)step_keys_calibrated());
     else                       Console.println("  loudness: the smooth velocity curve (velsteps 0)");
+    Console.printf("  pianist (2.1.7): velsmooth=%d  strikecomp=%d%s lag=%lu ms in force (rows give %lu, %u keys)  waiting=%u\n",
+                   g_velSmooth ? 1 : 0, g_strikeComp ? 1 : 0, g_strikeBypass ? " (bypassed: playing live)" : "",
+                   (unsigned long)comp_lag_in_force(), (unsigned long)strike_lag_ms(),
+                   (unsigned)step_delay_keys(), (unsigned)comp_waiting());
+    if (g_holdPwm > 0) Console.printf("  hold drop: to %u, %u ms after each strike%s\n", (unsigned)g_holdPwm,
+                                      (unsigned)g_holdAfterMs, g_fullPowerMode ? " (not with Full Power)" : "");
+    else               Console.println("  hold drop: off (holdpwm 0)");
     Console.printf("  freq=%u Hz   fullpower=%s   gap=%lu ms   minstrike=%lu ms\n",
                    g_pwmFreqHz, g_fullPowerMode ? "ON" : "OFF",
                    (unsigned long)g_minRetriggerGapMs,
@@ -1343,6 +1471,12 @@ static const SettingRow kSettingRows[] = {
     FACT_ROW("boardaddrproto", "%d", 1),
     // Addresses answering on the power bus that are no board, pedal or All Call.
     { "strays",    true, straysValue },
+    // velsmooth / strikecomp / stepdelay / strikebypass / holdpwm / holdafter
+    // exist (docs/BLE_SETTINGS.md, 2.1.7); the lag in force now (0 when not);
+    // how many keys hold a strike-delay row.
+    FACT_ROW("compproto",     "%d", 1),
+    FACT_ROW("strikelag",     "%lu", (unsigned long)comp_lag_in_force()),
+    FACT_ROW("delaykeys",     "%u", (unsigned)step_delay_keys()),
     BOOL_ROW("leds",        g_ledsEnabled),
     INT_ROW ("ledmode",     appState.ledMode),
     INT_ROW ("ledbright",   appState.ledBrightness),
@@ -1372,6 +1506,11 @@ static const SettingRow kSettingRows[] = {
     INT_ROW ("volume",      g_masterVolume),
     DEC_ROW ("velcurve",    g_velCurve),
     INT_ROW ("velsteps",    g_velSteps),          // 2.1.5: 0 = smooth, 2..8 fixed steps
+    BOOL_ROW("velsmooth",   g_velSmooth),         // 2.1.7
+    BOOL_ROW("strikecomp",  g_strikeComp),
+    INT_ROW ("holdpwm",     g_holdPwm),
+    INT_ROW ("holdafter",   g_holdAfterMs),
+    BOOL_ROW("strikebypass", g_strikeBypass),     // 2.1.7: live only, never saved
     DEC_ROW ("velmult",     g_velocityMult),
     INT_ROW ("min",         g_minStrikePWM),       // minwhite is the same variable
     INT_ROW ("minblack",    g_minStrikePWMBlack),
@@ -1500,6 +1639,7 @@ static void handleLine(char *line, ConsoleSource source) {
         else     Console.println("  unknown setting");
     } else if (!strcmp(line, "off")) {
         if (i2c_wave_active()) i2c_wave_stop(Console);   // the bus must be up for a release
+        comp_flush(); ledDelayFlush();             // nothing waiting in the strike-delay line strikes after the stop
         allKeysOff();
         clearLedReactive();
         pedal_release();          // pedal up → dampers drop → ringing stops
@@ -1514,6 +1654,7 @@ static void handleLine(char *line, ConsoleSource source) {
         // forces Full Power mode so any further notes don't use PWM.
         if (i2c_wave_active()) i2c_wave_stop(Console);   // the bus must be up for a release
         for (int i = 0; i < 5; ++i) { broadcastAllOff(); delay(40); }
+        comp_flush(); ledDelayFlush();             // nothing waiting in the strike-delay line strikes after the stop
         allKeysOff();
         clearLedReactive();
         pedal_release();          // dampers down — stop the ringing too
@@ -1599,7 +1740,7 @@ static void handleLine(char *line, ConsoleSource source) {
         unsigned long hz = 0, secs = 0;                     // 0 = until stopped
         const int got = sscanf(line + 7, "%7s %lu %lu", which, &hz, &secs);
         if (got >= 1 && !strcmp(which, "stop")) {
-            if (i2c_wave_active()) { i2c_wave_stop(Console); flushEventQueue(); }
+            if (i2c_wave_active()) { i2c_wave_stop(Console); flushEventQueue(); comp_flush(); ledDelayFlush(); }
             else Console.println("  signal test: not running");
             return;
         }
@@ -1611,6 +1752,10 @@ static void handleLine(char *line, ConsoleSource source) {
             return;
         }
         flushEventQueue();
+        // i2c_wave_start() releases every coil only once its arguments pass,
+        // so the strike-delay line's waiting releases go to the dispatcher now
+        // rather than being dropped; its waiting strikes are dropped.
+        comp_flush_keep_releases(); ledDelayFlush();
         i2c_wave_start(which, (uint32_t)hz, (uint32_t)secs, Console);
     } else if (!strcmp(line, "sweep")) {
         testSweepAllBoards();
@@ -2039,6 +2184,7 @@ static void handleLine(char *line, ConsoleSource source) {
     } else if (!strcmp(line, "steptable clear")) {
         memset(g_stepTable, 0, sizeof(g_stepTable));
         g_stepTableGen++;
+        step_delay_clear_all();                   // a delay row belongs to its steptable row (2.1.7)
         Console.println("  steptable cleared: every key spreads its steps over min..max");
     } else if (!strncmp(line, "steptable ", 10)) {
         // steptable <note>                 print the row
@@ -2065,6 +2211,7 @@ static void handleLine(char *line, ConsoleSource source) {
         if (!strcmp(tok, "clear")) {
             memset(&r, 0, sizeof(r));
             g_stepTableGen++;
+            step_delay_clear_key((uint8_t)note);  // 2.1.7: its delays go with it
             Console.printf("  steptable %ld cleared\n", note);
             return;
         }
@@ -2085,7 +2232,100 @@ static void handleLine(char *line, ConsoleSource source) {
         }
         r = nr;
         g_stepTableGen++;
+        step_delay_clear_key((uint8_t)note);      // 2.1.7: new steps, delays to measure again
         Console.printf("  steptable %ld = %u steps (saved by save or the auto-save)\n", note, (unsigned)nr.n);
+    } else if (!strncmp(line, "velsmooth ", 10)) {
+        // 2.1.7: loudness slides along a key's measured steps instead of snapping.
+        long v;
+        if (!parseLongIn(line + 10, 0, 1, &v)) { Console.println("  velsmooth out of range (0 or 1)"); return; }
+        g_velSmooth = (v != 0);
+        Console.printf("  velsmooth = %ld: %s%s\n", v,
+                       v ? "loudness slides between a key's steps" : "every note snaps to a step",
+                       (g_fullPowerMode || g_velSteps < 2) ? " (shows with fullpower 0 and velsteps 2..8)" : "");
+    } else if (!strncmp(line, "strikecomp ", 11)) {
+        // 2.1.7: the strike-delay line (strike_comp.h). Off: what waits goes now.
+        long v;
+        if (!parseLongIn(line + 11, 0, 1, &v)) { Console.println("  strikecomp out of range (0 or 1)"); return; }
+        g_strikeComp = (v != 0);
+        if (!g_strikeComp) comp_tick(millis());
+        if (!g_strikeComp)          Console.println("  strikecomp = 0: every note goes at once");
+        else if (comp_in_force())   Console.printf("  strikecomp = 1: every note waits %lu ms less its strike delay\n",
+                                                   (unsigned long)comp_lag_in_force());
+        else Console.printf("  strikecomp = 1 (not in force: needs fullpower 0, velsteps 2..8 and a stepdelay row%s)\n",
+                            g_strikeBypass ? "; strikebypass is 1" : "");
+    } else if (!strcmp(line, "stepdelay clear")) {
+        step_delay_clear_all();
+        Console.println("  stepdelay cleared: no key has strike delays");
+    } else if (!strncmp(line, "stepdelay ", 10)) {
+        // stepdelay <note>                 print the row
+        // stepdelay <note> clear           forget it
+        // stepdelay <note> <d1> .. <dN>    one delay (0..250 ms) per steptable step
+        static const char *kUsage = "  usage: stepdelay <note> [d1..dN 0..250, one per step | clear] | stepdelay clear";
+        char buf[96];
+        snprintf(buf, sizeof buf, "%s", line + 10);
+        char *save = nullptr;
+        char *tok = strtok_r(buf, " ", &save);
+        long note;
+        if (!tok || !parseLongIn(tok, 0, 127, &note)) { Console.println(kUsage); return; }
+        tok = strtok_r(nullptr, " ", &save);
+        if (!tok) {
+            if (!step_delay_valid((uint8_t)note)) { Console.printf("  stepdelay %ld: none\n", note); return; }
+            Console.printf("  stepdelay %ld:", note);
+            for (uint8_t i = 0; i < g_stepDelay[note].n; i++) Console.printf(" %u", (unsigned)g_stepDelay[note].ms[i]);
+            Console.println();
+            return;
+        }
+        if (!strcmp(tok, "clear")) {
+            if (strtok_r(nullptr, " ", &save)) { Console.println(kUsage); return; }
+            step_delay_clear_key((uint8_t)note);
+            Console.printf("  stepdelay %ld cleared\n", note);
+            return;
+        }
+        StepDelayRow nd = {};
+        while (tok) {
+            long d;
+            if (nd.n >= VEL_STEPS_MAX || !parseLongIn(tok, 0, STEP_DELAY_MAX_MS, &d)) { Console.println(kUsage); return; }
+            nd.ms[nd.n++] = (uint8_t)d;
+            tok = strtok_r(nullptr, " ", &save);
+        }
+        const StepRow &r = g_stepTable[note];
+        if (r.n < 2 || r.n > VEL_STEPS_MAX || nd.n != r.n) {
+            Console.printf("  stepdelay refused: key %ld has no steptable row of that length\n", note);
+            return;
+        }
+        g_stepDelay[note] = nd;
+        g_stepDelayGen++;
+        Console.printf("  stepdelay %ld = %u delays (saved by save or the auto-save)\n", note, (unsigned)nd.n);
+    } else if (!strncmp(line, "strikebypass ", 13)) {
+        // 2.1.7: playing live, no strike delay. Never saved; over Bluetooth it
+        // ends with the link that set it, over USB at a restart.
+        const char *arg = line + 13;
+        if (strcmp(arg, "0") != 0 && strcmp(arg, "1") != 0) {
+            Console.println("  usage: strikebypass 0|1");
+            return;
+        }
+        strikeBypassSet(arg[0] == '1', source);
+        Console.printf("  strike bypass = %c (live only, never saved; %s)\n", arg[0],
+                       s_strikeBypassBle ? "ends with this Bluetooth link" : "until a restart");
+    } else if (!strncmp(line, "holdpwm ", 8)) {
+        // 2.1.7: a struck coil drops to this PWM holdafter ms after its strike.
+        long v;
+        if (!parseLongIn(line + 8, 0, 4095, &v) || (v != 0 && v < HOLD_PWM_MIN)) {
+            Console.println("  holdpwm out of range (0 or 200..4095)");
+            return;
+        }
+        g_holdPwm = (uint16_t)v;
+        if (v == 0) Console.println("  holdpwm = 0: a struck key stays at its strike level");
+        else Console.printf("  holdpwm = %ld: a key struck harder drops to it %u ms after the strike%s\n", v,
+                            (unsigned)g_holdAfterMs, g_fullPowerMode ? " (shows once fullpower is 0)" : "");
+    } else if (!strncmp(line, "holdafter ", 10)) {
+        long v;
+        if (!parseLongIn(line + 10, HOLD_AFTER_MIN_MS, HOLD_AFTER_MAX_MS, &v)) {
+            Console.println("  holdafter out of range (20..500 ms)");
+            return;
+        }
+        g_holdAfterMs = (uint16_t)v;
+        Console.printf("  holdafter = %ld ms%s\n", v, g_holdPwm ? "" : " (holdpwm is 0: no drop)");
     } else if (!strncmp(line, "calstrike ", 10)) {
         // The app's listening calibration (2.1.5): one strike at a raw PWM for
         // CAL_STRIKE_MS, then the verified OFF; one at a time, CAL_STRIKE_GAP_MS apart.
@@ -2194,11 +2434,8 @@ static void handleLine(char *line, ConsoleSource source) {
         if (sscanf(line + 5, "%d %d", &n, &v) != 2) {
             Console.println("  usage: note <midi> <velocity>"); return;
         }
-        if (v == 0) {
-            dispatchNoteOff((uint8_t)n);
-        } else {
-            dispatchNoteOn((uint8_t)n, (uint8_t)v);
-        }
+        // Through the strike-delay line (2.1.7), as the queue's notes are.
+        comp_submit(v != 0, (uint8_t)n, (uint8_t)v, millis());
     } else if (!strncmp(line, "rawnote ", 8)) {
         // Strike tester: fire a MIDI note at a RAW pwm (0..4096), bypassing
         // the velocity curve / min-strike. Lets you sweep
@@ -2585,6 +2822,7 @@ void loop() {
         for (int i = 0; i < 64 && MIDI.read(); i++) {}
         s_discardBleNotes = false;
         flushEventQueue();       // discard any MIDI events queued before the drop
+        comp_flush(); ledDelayFlush();            // ... and those waiting in the strike-delay line
         allKeysOff();            // release outputs + clear every deferred timer
         clearLedReactive();      // and drop any sustained LEDs
         pedal_release();         // lift the pedal or the piano rings on
@@ -2606,6 +2844,7 @@ void loop() {
 
     if (g_requestAllOff) {
         g_requestAllOff = false;
+        comp_flush(); ledDelayFlush();            // nothing waiting in the strike-delay line strikes after it
         allKeysOff();
         clearLedReactive();      // held LEDs release on all-notes-off too
         pedal_release();         // CC120/121/123 releases the pedal as well (the
@@ -2667,46 +2906,29 @@ void loop() {
     // that the cap doesn't add audible latency, but it guarantees the
     // watchdog above keeps its ~100 Hz cadence even under a note flood.
     static const int kMaxDrainPerLoop = 24;
+    // The strike-delay line (2.1.7, strike_comp.h) first: what is due goes to
+    // the dispatcher every pass, so its timing is to the pass, not the 10 ms
+    // tick. After the safety ticks and the stops above (rule 6), like the drain.
+    strikeBypassCheckLink();
+    comp_tick(millis());
+    ledDelayTick(millis());   // the lights whose sound has landed
     NoteEvent staged[kMaxDrainPerLoop];
     int staged_count = 0;
     NoteEvent e;
     while (staged_count < kMaxDrainPerLoop && dequeueEvent(e)) {
         // Fire / release the solenoid via the PCA9685 chain (outside the
         // queue lock — I²C is slow).
-        if (e.on) dispatchNoteOn(e.note, e.velocity);
-        else      dispatchNoteOff(e.note);
+        // Through the strike-delay line (2.1.7): not in force, it dispatches
+        // at once, exactly as before.
+        comp_submit(e.on != 0, e.note, e.velocity, millis());
 
         // Light the note's LED RIGHT HERE — the same place, same instant the
         // solenoid fires — so the strip is perfectly in sync and never dropped
         // by LVGL lock contention (the old bug: reactions lived inside the
-        // ui_lock block and vanished when the screen was busy).
-        if (g_ledsEnabled && appState.ledMode == LED_MODE_NOTE_REACTIVE) {
-            int idx = noteToLed(e.note);
-            int n   = ledUsable();          // stay within the keyed LEDs (dark tail)
-            int g   = appState.ledGlow;
-            if (e.on) {
-                CRGB col = reactiveColorFor(e.note, e.velocity);
-                // Peak brightness: full, or scaled by velocity if enabled.
-                uint8_t peak = appState.ledVelBright
-                               ? (uint8_t)map(e.velocity, 1, 127, 60, 255) : 255;
-                for (int d = -g; d <= g; d++) {       // center + glow neighbours
-                    int j = idx + d;
-                    if (j < 0 || j >= n) continue;
-                    // Linear falloff from the center; brighter note wins overlaps.
-                    uint8_t h = (g == 0) ? peak
-                                : (uint8_t)((int)peak * (g + 1 - abs(d)) / (g + 1));
-                    if (h > noteHeat[j]) { noteHeat[j] = h; noteColor[j] = col; }
-                    if (ledHeld[j] < 255) ledHeld[j]++;   // key down → sustain
-                }
-            } else {
-                for (int d = -g; d <= g; d++) {       // key up → allow it to fade
-                    int j = idx + d;
-                    if (j < 0 || j >= n) continue;
-                    if (ledHeld[j] > 0) ledHeld[j]--;
-                }
-            }
-            s_ledReactiveDirty = true;    // ask the loop to push a frame ASAP
-        }
+        // ui_lock block and vanished when the screen was busy). With strike
+        // compensation in force the solenoid fires later, so the light waits
+        // the same lag (ledReactLater).
+        ledReactLater(e.on != 0, e.note, e.velocity, millis());
 
         staged[staged_count++] = e;
     }

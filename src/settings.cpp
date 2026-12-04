@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "config.h"
 #include "power_boards.h"
+#include "strike_comp.h"
 #include "ui.h"
 #include "pedal.h"
 #include "console_out.h"   // all prints: replies reach the app when a Bluetooth
@@ -118,6 +119,20 @@ void settings_load() {
         if (!ok) memset(&r, 0, sizeof(r));
     }
 
+    // Playing like a pianist (2.1.7): all off unless saved otherwise. A value
+    // out of range is the default; a delay row that does not match its key's
+    // steptable row (or holds a delay over 250 ms) is no row.
+    g_velSmooth  = p.getBool("velSmooth",  false);
+    g_strikeComp = p.getBool("strikeComp", false);
+    g_holdPwm    = p.getUShort("holdPwm", 0);
+    if (g_holdPwm != 0 && (g_holdPwm < HOLD_PWM_MIN || g_holdPwm > 4095)) g_holdPwm = 0;
+    g_holdAfterMs = p.getUShort("holdAfter", DEFAULT_HOLD_AFTER_MS);
+    if (g_holdAfterMs < HOLD_AFTER_MIN_MS || g_holdAfterMs > HOLD_AFTER_MAX_MS) g_holdAfterMs = DEFAULT_HOLD_AFTER_MS;
+    if (p.getBytes("stepDly", g_stepDelay, sizeof(g_stepDelay)) != sizeof(g_stepDelay)) {
+        memset(g_stepDelay, 0, sizeof(g_stepDelay));            // no delays measured yet
+    }
+    step_delay_validate();
+
     p.end();
     Console.println("[settings] loaded from NVS");
 }
@@ -183,6 +198,11 @@ void settings_save() {
     p.putUChar("velSteps", g_velSteps);
     p.putBytes("boardAddr", g_boardAddr, sizeof(g_boardAddr));
     p.putBytes("stepTbl", g_stepTable, sizeof(g_stepTable));
+    p.putBool  ("velSmooth",  g_velSmooth);           // 2.1.7
+    p.putBool  ("strikeComp", g_strikeComp);
+    p.putUShort("holdPwm",    g_holdPwm);
+    p.putUShort("holdAfter",  g_holdAfterMs);
+    p.putBytes ("stepDly",    g_stepDelay, sizeof(g_stepDelay));
 
     p.end();
     s_lastSaveMs = millis();
@@ -208,6 +228,9 @@ struct SettingsSnap {
     uint8_t  velSteps;
     uint32_t stepGen;     // g_stepTableGen: any steptable change
     uint8_t  boardAddr[8];
+    bool     velSmooth, strikeComp;   // 2.1.7 (strikebypass is live only: never here)
+    uint16_t holdPwm, holdAfter;
+    uint32_t delayGen;    // g_stepDelayGen: any stepdelay change
 };
 static SettingsSnap s_snap;
 static bool s_snapValid = false;
@@ -244,6 +267,9 @@ static void takeSnap(SettingsSnap &s) {
     memcpy(s.keyForce, g_keyForceMult, sizeof(s.keyForce));
     s.velSteps = g_velSteps; s.stepGen = g_stepTableGen;
     memcpy(s.boardAddr, g_boardAddr, sizeof(s.boardAddr));
+    s.velSmooth = g_velSmooth; s.strikeComp = g_strikeComp;
+    s.holdPwm = g_holdPwm; s.holdAfter = g_holdAfterMs;
+    s.delayGen = g_stepDelayGen;
 }
 
 void settings_tick() {
