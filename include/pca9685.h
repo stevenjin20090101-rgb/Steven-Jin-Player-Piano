@@ -46,6 +46,9 @@ void wire_lock_init();
 // Total I²C writes that failed even after retry — an EMI-storm meter.
 // Shown in "status" and the heartbeat log.
 extern uint32_t g_i2cFailCount;
+// Reads that failed (2.1.8, the board guard): counted apart from the writes,
+// so `!i2cfails` keeps meaning what it always has.
+extern uint32_t g_i2cReadFailCount;
 
 // Run the bus-recovery dance immediately, bypassing its 100 ms rate limit.
 // Used by the safety escalation when even the ALLCALL broadcast fails —
@@ -72,6 +75,28 @@ public:
     bool allOff();                                 // FULL_OFF on every channel;
                                                    // false = write not confirmed
     bool setPWMFrequency(uint16_t hz);             // 24..1526 Hz
+    // Primitive reads (2.1.8, the board guard in power_boards.cpp): register
+    // pointer write, repeated start, read; under WireGuard. False on any
+    // failure (counted in g_i2cReadFailCount); nothing is ever written.
+    bool readChannel(uint8_t channel, uint8_t out[4]);     // LEDn_ON_L..OFF_H
+    bool readAll(uint8_t mode[2], uint8_t leds[64]);       // MODE1, MODE2; LED0..LED15
+    bool readPrescale(uint8_t *ps);
+    // The four register bytes setPWM writes for `value` (0 = FULL_OFF,
+    // >= 4095 = FULL_ON, else rising at 0 and falling at value).
+    static void encodePWM(uint16_t value, uint8_t out[4]) {
+        if (value == 0)         { out[0] = 0; out[1] = 0;    out[2] = 0;                   out[3] = 0x10; }
+        else if (value >= 4095) { out[0] = 0; out[1] = 0x10; out[2] = 0;                   out[3] = 0;    }
+        else                    { out[0] = 0; out[1] = 0;    out[2] = (uint8_t)(value & 0xFF); out[3] = (uint8_t)((value >> 8) & 0x0F); }
+    }
+    // The PRE_SCALE value setPWMFrequency writes for `hz` (clamped 24..1526).
+    static uint8_t prescaleFor(uint16_t hz) {
+        if (hz < 24)   hz = 24;
+        if (hz > 1526) hz = 1526;
+        uint32_t ps = (25000000UL / (4096UL * hz)) - 1;
+        if (ps < 3)   ps = 3;
+        if (ps > 255) ps = 255;
+        return (uint8_t)ps;
+    }
     uint8_t address() const { return _addr; }
     void    setAddress(uint8_t a) { _addr = a; }   // board address override (2.1.6)
 
@@ -79,6 +104,7 @@ private:
     uint8_t _addr;
     bool writeReg(uint8_t reg, uint8_t val);
     bool writeBurst(uint8_t reg, const uint8_t *data, uint8_t n);
+    bool readRegs(uint8_t reg, uint8_t *out, uint8_t n);
 };
 
 namespace PCA9685Reg {

@@ -115,6 +115,21 @@ never ignore those return values.
    pass, sends the waiting releases on instead of dropping them. `tools/dispatch-sim` scenarios
    `comp` and `holddrop`.
 
+11. **The hybrid adds no hold time; the guard only ever switches off** (2.1.8, all off by default).
+   The *strike window* (`strikewin`) is the hold drop's rewrite with FULL_ON as its target: one
+   more write to a coil already believed ON, from the same energize, never moving `s_onAt` or any
+   ceiling, skipped while inhibited, cancelled like the hold drop, and keeping `coilsVerifiedOff()`
+   false while pending. With the *board guard* (`i2cguard`) on, a verified OFF is a write
+   acknowledged AND read back as FULL_OFF (three attempts; one that never matches stays owed
+   through `s_needOff` exactly like a NACKed OFF; a read-back that itself fails falls back to the
+   acknowledgement, as before the guard). The *scrub* (`tickBoardScrub`) may only: switch off a
+   channel the model believes off (no `s_onAt`, no `s_needOff`, no pending rewrite) or an unwired
+   one, through the checked path — a failed one stays owed; and re-initialise a board whose
+   MODE1/MODE2/prescale read wrong on two turns in a row, clearing that board's model only after
+   `begin()` verified its all-off (rule 5's rule). It never energizes, never clears a model on one
+   read, never acts on a failed read, and leaves boards that stop answering to `tickChipHealth`.
+   `tools/dispatch-sim` scenarios `strikewin`, `topfull`, `guard`.
+
 **The Bluetooth lock never gates a release** (2.1.0, `docs/BLE_LOCK.md`): NoteOff, CC 120/121/123,
 CC64 below 64, `off`, `broadcast`, the disconnect stop and the hold watchdog work for every connection,
 trusted or not; the lock only drops NoteOns, pedal-down and commands that change or drive something.

@@ -78,6 +78,25 @@ simulated millisecond, after the safety ticks, as in `loop()`:
   times at most (the simulator can fail non-zero writes too); the hold watchdog still cuts at the
   ceiling from the first strike; a fast repeat gets a fresh drop.
 
+The hybrid (2.1.8, all off by default). The PCA9685 stub answers the guard's reads (channel
+registers, MODE1/MODE2, prescale) and can inject a write that lands a wrong value or on the next
+channel, an output switched on behind the firmware's back, a corrupted mode or prescale, and
+failing reads:
+
+- `strikewin` — one rewrite to FULL_ON at +W; none for a strike at full, after a release, with
+  Full Power or while inhibited; three tries at most; `holdpwm` ignored while the window is on;
+  the hold watchdog still cuts from the first strike; a fast repeat gets a fresh window;
+  `strikewin 0` as 2.1.7.
+- `topfull` — off is 2.1.7 for all 127 velocities; the top step (snapped), the top band (no row),
+  a flurry lifted onto the top, and smooth positions within half a step of the top strike FULL_ON;
+  everything below unchanged.
+- `guard` — guard off sends the same writes as 2.1.7 and no reads; a garbled strike and a garbled
+  OFF are corrected and counted; an OFF that never verifies stays owed until the 10 ms retry lands;
+  a write landing on another channel is corrected and the stray it left is switched off within a
+  scrub turn; strays on a wired and an unwired channel are switched off; a corrupted mode
+  re-initialises its board on the second turn, not the first (its believed-on coil cleared only
+  then); a prescale wrong once never does; failing reads change nothing.
+
 Every scenario also asks `coilsVerifiedOff()` on every simulated millisecond
 (inside the sweep too, where no safety tick runs) and fails if it ever says
 "all off" while a simulated channel is on.

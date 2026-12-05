@@ -53,11 +53,13 @@ int  SimSerial::availableForWrite() { return 128; }
 
 SemaphoreHandle_t g_wireMutex = nullptr;
 uint32_t g_i2cFailCount = 0;
+uint32_t g_i2cReadFailCount = 0;   // 2.1.8: the board guard's reads
 void i2cForceRecovery() {}
 TwoWire Wire, Wire1;
 
 // ---- simulated PCA9685 chips ----------------------------------------------
-struct SimChip { uint8_t addr; uint16_t ch[16]; uint32_t onSince[16]; uint32_t maxOn[16]; int lifts[16]; int strikes[16]; uint32_t offAt[16]; };
+struct SimChip { uint8_t addr; uint16_t ch[16]; uint32_t onSince[16]; uint32_t maxOn[16]; int lifts[16]; int strikes[16]; uint32_t offAt[16];
+                 uint8_t mode1, mode2, prescale; int readAlls; };   // 2.1.8: the registers the guard reads
 static SimChip g_chips[8]; static int g_nChips = 0;
 static SimChip* chipFor(uint8_t a) { for (int i = 0; i < g_nChips; i++) if (g_chips[i].addr == a) return &g_chips[i]; return nullptr; }
 // Fault injection: every OFF write (value 0, allOff, ALLCALL) fails while now is in [from, to),
@@ -95,25 +97,68 @@ uint8_t TwoWire::endTransmission() {
     }
     return 0;
 }
+// 2.1.8 (the board guard): every setPWM() call and every read is counted, and
+// faults can be injected — the next writes to one channel landing a wrong
+// value (an OFF lands as PWM 2048, anything else at half) or on the next
+// channel instead, and a window in which every read fails. Outputs switched on
+// behind the firmware's back and a corrupted MODE1/MODE2/prescale are set
+// directly on the SimChip by the scenario.
+static int      g_writes = 0, g_reads = 0;
+static uint8_t  g_garbleAddr = 0; static int g_garbleCh = -1, g_garbleLeft = 0, g_garbleKind = 0;   // 0 wrong value, 1 next channel
+static uint32_t g_failReadFrom = 1, g_failReadTo = 0;
+static bool readFails(uint8_t a) {
+    g_reads++;
+    if (deadChip(a) || (g_now >= g_failReadFrom && g_now < g_failReadTo)) { g_i2cReadFailCount++; return true; }
+    return false;
+}
 bool PCA9685::begin() {
     SimChip* c = chipFor(_addr);
     if (!c) { c = &g_chips[g_nChips++]; memset(c, 0, sizeof(*c)); c->addr = _addr; }
     if (deadChip(_addr)) { g_i2cFailCount++; return false; }   // its first write NACKed
     for (int ch = 0; ch < 16; ch++) setChannel(*c, ch, 0);
+    c->mode1 = 0x21; c->mode2 = 0x04;                          // AI | ALLCALL, awake; OUTDRV
+    return true;
+}
+bool PCA9685::readChannel(uint8_t channel, uint8_t out[4]) {
+    SimChip* c = chipFor(_addr); if (!c || channel >= 16 || readFails(_addr)) return false;
+    encodePWM(c->ch[channel], out);
+    return true;
+}
+bool PCA9685::readAll(uint8_t mode[2], uint8_t leds[64]) {
+    SimChip* c = chipFor(_addr); if (!c || readFails(_addr)) return false;
+    c->readAlls++;
+    mode[0] = c->mode1; mode[1] = c->mode2;
+    for (int ch = 0; ch < 16; ch++) encodePWM(c->ch[ch], &leds[4 * ch]);
+    return true;
+}
+bool PCA9685::readPrescale(uint8_t *ps) {
+    SimChip* c = chipFor(_addr); if (!c || readFails(_addr)) return false;
+    *ps = c->prescale;
     return true;
 }
 bool PCA9685::isConnected() { return !deadChip(_addr); }
 bool PCA9685::setPWM(uint8_t channel, uint16_t value) {
+    g_writes++;
     if (value != 0) g_nonZeroWrites++;
     if (value != 0 && g_now >= g_failOnFrom && g_now < g_failOnTo) { g_i2cFailCount++; return false; }
     SimChip* c = chipFor(_addr); if (!c || channel >= 16) return false;
     if (deadChip(_addr)) { g_i2cFailCount++; return false; }
     if (value == 0 && offWriteFails()) { g_i2cFailCount++; return false; }   // failed OFF: coil stays as it was
+    if (g_garbleLeft > 0 && _addr == g_garbleAddr && channel == g_garbleCh) {   // acknowledged, landed wrong
+        g_garbleLeft--;
+        if (g_garbleKind == 0) setChannel(*c, channel, value == 0 ? 2048 : (value >= 4095 ? 2048 : value / 2));
+        else                   setChannel(*c, (channel + 1) % 16, value >= 4095 ? 4096 : value);
+        return true;
+    }
     setChannel(*c, channel, value >= 4095 ? 4096 : value);
     return true;
 }
 bool PCA9685::allOff() { SimChip* c = chipFor(_addr); if (!c) return false; if (deadChip(_addr)) { g_deadAllOffs++; g_i2cFailCount++; return false; } if (offWriteFails()) return false; for (int ch = 0; ch < 16; ch++) setChannel(*c, ch, 0); return true; }
-bool PCA9685::setPWMFrequency(uint16_t) { return true; }
+bool PCA9685::setPWMFrequency(uint16_t hz) {
+    SimChip* c = chipFor(_addr); if (!c) return false;
+    c->prescale = prescaleFor(hz); c->mode1 = 0xA1;            // RESTART set, as the driver leaves it
+    return true;
+}
 bool PCA9685::writeReg(uint8_t, uint8_t) { return true; }
 bool PCA9685::writeBurst(uint8_t, const uint8_t*, uint8_t) { return true; }
 
@@ -126,13 +171,18 @@ static bool anyChannelOn() {
     for (int i = 0; i < g_nChips; i++) for (int ch = 0; ch < 16; ch++) if (g_chips[i].ch[ch]) return true;
     return false;
 }
-static void checkVerifiedOffClaim() { if (coilsVerifiedOff() && anyChannelOn()) g_falseOffClaims++; }
+// 2.1.8: while a scenario has deliberately switched an output on behind the
+// firmware's back (the guard's stray test), the firmware cannot know of it, so
+// the claim is not checked until the scrub has switched it off.
+static bool g_strayPlanted = false;
+static void checkVerifiedOffClaim() { if (!g_strayPlanted && coilsVerifiedOff() && anyChannelOn()) g_falseOffClaims++; }
 static void ticks() { tickAutoRelease(); tickPendingFires(); tickRestrike(); }   // same order as loop()
 static void advanceTo(uint32_t t) {
     while (g_now < t) {
         g_now++;
         if (g_now % 10 == 0) ticks();
         comp_tick(g_now);          // every loop() pass, after the safety ticks (2.1.7; no-op when empty)
+        tickBoardScrub(g_now);     // next to tickChipHealth() in loop() (2.1.8; nothing with the guard off)
         checkVerifiedOffClaim();
     }
 }
@@ -587,7 +637,7 @@ static uint16_t ref216(uint8_t note, uint8_t vel) {
 }
 // Strike, read, release: 200 ms apart (no gap, no flurry with burstboost 0).
 static uint16_t probeKey(uint32_t &t, uint8_t note, uint8_t vel) {
-    const int ch = (note == 61) ? 15 : 0;            // 60 -> ch 0, 61 (C#4) -> ch 15
+    const int ch = (note == 61) ? 15 : (note == 62) ? 1 : 0;   // 60 -> ch 0, 61 (C#4) -> ch 15, 62 (D4) -> ch 1
     at(t); dispatchNoteOn(note, vel);
     at(t + 1); uint16_t v = chipFor(0x43)->ch[ch];
     at(t + 100); dispatchNoteOff(note);
@@ -855,6 +905,224 @@ static int scenarioHoldDrop() {
     return hookResult("holddrop", "one rewrite to 800 at +80  none: release / Full Power / at holdpwm / inhibited  3 tries max  watchdog at +2000 from first strike  fresh drop on repeat");
 }
 
+// ---- 2.1.8: the hybrid -------------------------------------------------------
+// strikewin: PWM only for the strike, then FULL_ON once, W ms after it.
+static int scenarioStrikeWin() {
+    setupSteps(5);                                          // vel 64 -> 2000, vel 127 -> 3000
+    g_minStrikeMs = 40; g_isoGapMs = 0;
+    auto ch0 = []() { return chipFor(0x43)->ch[0]; };
+    int w;
+    // strikewin 0: as 2.1.7, no rewrite of any kind.
+    at(0); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(400); expect(ch0() == 2000 && g_nonZeroWrites - w == 1, "strikewin 0: no rewrite (2.1.7)");
+    at(450); dispatchNoteOff(60);
+    g_strikeWinMs = 100;
+    // (a) The window.
+    at(1000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(1099); expect(ch0() == 2000, "struck on PWM 2000");
+    at(1100); expect(ch0() == 4096, "+100: rewritten to FULL_ON");
+    at(1400); expect(ch0() == 4096 && g_nonZeroWrites - w == 2, "once: two writes in all");
+    at(1450); dispatchNoteOff(60);
+    at(1460); expect(!chOn(0), "released");
+    // (b) A strike already at full: none.
+    g_maxStrikePWM = 4095;
+    at(2000); w = g_nonZeroWrites; dispatchNoteOn(60, 127);
+    at(2300); expect(ch0() == 4096 && g_nonZeroWrites - w == 1, "a strike at full: no rewrite");
+    at(2350); dispatchNoteOff(60);
+    g_maxStrikePWM = 3000;
+    // (c) After a release: none.
+    at(3000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(3050); dispatchNoteOff(60);
+    at(3300); expect(!chOn(0) && g_nonZeroWrites - w == 1, "released at +50: no rewrite");
+    // (d) Full Power: none.
+    g_fullPowerMode = true;
+    at(4000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(4300); expect(ch0() == 4096 && g_nonZeroWrites - w == 1, "Full Power: no rewrite");
+    at(4350); dispatchNoteOff(60);
+    g_fullPowerMode = false;
+    // (e) Inhibited: none.
+    at(5000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(5050); set_energize_inhibit(true);
+    at(5300); expect(ch0() == 2000 && g_nonZeroWrites - w == 1, "energize inhibited: no rewrite");
+    at(5350); dispatchNoteOff(60);
+    at(5360); expect(!chOn(0), "released while inhibited");
+    set_energize_inhibit(false);
+    // (f) Three tries at most.
+    g_failOnFrom = T0 + 6095; g_failOnTo = T0 + 6200;
+    at(6000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(6300); expect(ch0() == 2000 && g_nonZeroWrites - w == 4, "every try fails: three tries, then it stays on PWM");
+    at(6350); dispatchNoteOff(60);
+    // (g) holdpwm ignored while the window is on.
+    g_holdPwm = 800; g_holdAfterMs = 50;
+    at(7000); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(7060); expect(ch0() == 2000, "no hold drop at +50");
+    at(7100); expect(ch0() == 4096, "the window at +100 instead");
+    at(7300); expect(g_nonZeroWrites - w == 2, "two writes in all");
+    at(7350); dispatchNoteOff(60);
+    g_holdPwm = 0; g_holdAfterMs = 80;
+    // (h) The watchdog still cuts at the ceiling from the first strike.
+    at(8000); dispatchNoteOn(60, 64);
+    at(8100); expect(ch0() == 4096, "held: at full after the window");
+    at(9000); dispatchNoteOn(60, 64);               // NoteOn again, no NoteOff: PWM again, a new window
+    at(9050); expect(ch0() == 2000, "re-struck on PWM");
+    at(9100); expect(ch0() == 4096, "its own window");
+    at(10100); expect(!chOn(0) && offAtRel(0) == 10000, "cut at +2000 from the FIRST strike (hold ceiling)");
+    at(10500); dispatchNoteOff(60);
+    // (i) A fast repeat gets a fresh window.
+    at(11000); dispatchNoteOn(60, 64);
+    at(11200); dispatchNoteOff(60);
+    at(11240); w = g_nonZeroWrites; dispatchNoteOn(60, 64);
+    at(11339); expect(ch0() == 2000, "repeat struck on PWM");
+    at(11340); expect(ch0() == 4096 && g_nonZeroWrites - w == 2, "the repeat's own window at +100");
+    at(11400); dispatchNoteOff(60);
+    at(12000);
+    expect(!anyChannelOn() && coilsVerifiedOff(), "all off, verified");
+    expect(chipFor(0x43)->maxOn[0] <= g_maxHoldMs, "no coil past the hold ceiling");
+    return hookResult("strikewin", "strikewin 0 = 2.1.7  FULL_ON at +100  none: at full / release / Full Power / inhibited  3 tries max  holdpwm ignored  watchdog at +2000 from first strike  fresh window on repeat");
+}
+
+// topfull: the top step strikes at 4095 (FULL_ON); everything below unchanged.
+static int scenarioTopFull() {
+    setupSteps(4);
+    const uint16_t row[4] = {1000, 1500, 2000, 2500};
+    for (int i = 0; i < 4; i++) g_stepTable[60].pwm[i] = row[i];
+    g_stepTable[60].n = 4; g_stepTableGen++;
+    uint32_t t = 0;
+    int diffs = 0;
+    for (int v = 1; v <= 127; v++) if (probeKey(t, 60, (uint8_t)v) != ref216(60, (uint8_t)v)) diffs++;
+    expect(diffs == 0, "topfull 0: every velocity as 2.1.7 (a row)");
+    g_topFull = true;
+    int top = 0, below = 0, wrong = 0;
+    for (int v = 1; v <= 127; v++) {
+        const uint16_t p = probeKey(t, 60, (uint8_t)v), r = ref216(60, (uint8_t)v);
+        if (r == 2500) { top++; if (p != 4096) wrong++; }
+        else           { below++; if (p != r) wrong++; }
+    }
+    expect(wrong == 0 && top > 0 && below > 0, "snapped, a row: the top step at 4095 (FULL_ON), every other step unchanged");
+    expect(probeKey(t, 62, 127) == 4096 && probeKey(t, 62, 90) == ref216(62, 90), "snapped, no row: the top band at full, below unchanged");
+    // After the flurry lift: band 2 lifted to the top step strikes full.
+    g_burstBoostPct = 60; g_burstGapMs = 110;
+    at(t); dispatchNoteOn(62, 100);
+    at(t + 20); dispatchNoteOn(60, 90);
+    at(t + 21); const uint16_t fl = chipFor(0x43)->ch[0];
+    at(t + 120); dispatchNoteOff(60); dispatchNoteOff(62);
+    t += 300;
+    g_burstBoostPct = 0;
+    expect(fl == 4096, "a flurry lifts velocity 90 onto the top step: full");
+    // Smooth: within half a step of the top (x > 2.5, velocity 107 and up).
+    g_velSmooth = true;
+    expect(probeKey(t, 60, 107) == 4096 && probeKey(t, 60, 127) == 4096, "smooth, a row: velocity 107..127 at full");
+    expect(probeKey(t, 60, 106) == 2250, "smooth, a row: velocity 106 (x = 2.5) on the line, 2250");
+    g_topFull = false;
+    int smoothDiffs = 0;
+    for (int v = 1; v <= 106; v++) { g_topFull = false; uint16_t a = probeKey(t, 60, (uint8_t)v); g_topFull = true; if (probeKey(t, 60, (uint8_t)v) != a) smoothDiffs++; }
+    expect(smoothDiffs == 0, "smooth, a row: below the top unchanged");
+    expect(probeKey(t, 62, 107) == 4096 && probeKey(t, 62, 64) == 2000, "smooth, no row: the top at full, velocity 64 on the curve");
+    g_velSmooth = false; g_topFull = false;
+    at(t + 500);
+    expect(!anyChannelOn() && coilsVerifiedOff(), "all off, verified");
+    return hookResult("topfull", "off = 2.1.7 (127 velocities)  snapped top step / no-row top band at FULL_ON  flurry lift onto the top  smooth x > last - 0.5  below unchanged");
+}
+
+// i2cguard: checked writes and the scrub.
+static int scenarioGuard() {
+    setupSteps(5);
+    g_minStrikeMs = 40; g_isoGapMs = 0;
+    SimChip *c3 = chipFor(0x43);
+    // (1) Guard off: exactly 2.1.7's writes and no reads. Guard on, no faults: one read per write.
+    int w0 = g_writes, r0 = g_reads;
+    for (int k = 0; k < 10; k++) { at(k * 300); dispatchNoteOn((uint8_t)(48 + k), 64); at(k * 300 + 200); dispatchNoteOff((uint8_t)(48 + k)); }
+    at(3200);
+    const int offWrites = g_writes - w0, offReads = g_reads - r0;
+    expect(offWrites == 20 && offReads == 0, "guard off: 20 writes for 10 notes (a strike and an OFF each), no reads");
+    g_i2cGuard = true;
+    w0 = g_writes; r0 = g_reads;
+    const int scrub0 = c3->readAlls;
+    for (int k = 0; k < 10; k++) { at(4000 + k * 300); dispatchNoteOn((uint8_t)(48 + k), 64); at(4000 + k * 300 + 200); dispatchNoteOff((uint8_t)(48 + k)); }
+    at(7200);
+    expect(g_writes - w0 == 20 && g_i2cFix == 0 && g_strayFix == 0 && g_chipFix == 0, "guard on, no faults: the same 20 writes, nothing corrected");
+    expect(c3->readAlls > scrub0, "the scrub reads board 3 in its turn");
+    // (2) A garbled strike: corrected and counted.
+    g_garbleAddr = 0x43; g_garbleCh = 0; g_garbleLeft = 1; g_garbleKind = 0;
+    at(8000); w0 = g_writes; dispatchNoteOn(60, 64);
+    expect(c3->ch[0] == 2000 && g_writes - w0 == 2 && g_i2cFix == 1, "a strike landing at 1000 is rewritten: 2000, counted");
+    // (3) A garbled OFF: corrected.
+    g_garbleLeft = 1;
+    at(8200); dispatchNoteOff(60);
+    expect(!chOn(0) && coilsVerifiedOff() && g_i2cFix == 2, "an OFF landing as PWM is rewritten: off and verified, counted");
+    // ... and one that never verifies stays owed and is retried.
+    at(8500); dispatchNoteOn(60, 64);
+    g_garbleLeft = 10;
+    at(8700); dispatchNoteOff(60);
+    expect(chOn(0) && !coilsVerifiedOff(), "never matched: the OFF stays owed (the coil is on at PWM 2048)");
+    uint32_t offAt = 0;
+    for (uint32_t t = 8701; t <= 9000; t++) { at(t); if (!offAt && !chOn(0)) offAt = t; }
+    expect(offAt > 8700 && offAt <= 8740 && coilsVerifiedOff() && g_garbleLeft == 0, "retried by the watchdog's 10 ms OFF retry until it verifies");
+    // (4) A write landing on another channel: corrected; the stray it left is the scrub's.
+    g_garbleKind = 1; g_garbleLeft = 1;
+    g_strayPlanted = true;
+    const uint32_t stray0 = g_strayFix;
+    at(9500); dispatchNoteOn(60, 64);
+    expect(c3->ch[0] == 2000 && c3->ch[1] == 2000, "the strike rewritten to its channel; ch 1 (D4) left on behind the firmware's back");
+    uint32_t strayOff = 0;
+    for (uint32_t t = 9501; t <= 10300; t++) { at(t); if (!strayOff && c3->ch[1] == 0) strayOff = t; }
+    expect(strayOff && strayOff - 9500 <= 700 && g_strayFix == stray0 + 1 && c3->ch[0] == 2000, "switched off within one scrub turn, counted; the real note untouched");
+    at(10350); dispatchNoteOff(60);
+    g_garbleKind = 0;
+    g_strayPlanted = false;
+    // (5) Outputs switched on behind the firmware's back: a wired channel and an unwired one.
+    SimChip *c4 = chipFor(0x44), *c5 = chipFor(0x45);
+    at(11000); setChannel(*c4, 3, 4096); setChannel(*c5, 8, 1500); g_strayPlanted = true;
+    uint32_t off4 = 0, off5 = 0;
+    for (uint32_t t = 11001; t <= 11800; t++) { at(t); if (!off4 && !c4->ch[3]) off4 = t; if (!off5 && !c5->ch[8]) off5 = t; }
+    g_strayPlanted = false;
+    expect(off4 && off5 && off4 - 11000 <= 700 && off5 - 11000 <= 700 && g_strayFix == stray0 + 3, "a stray on a wired and an unwired channel: off within one turn, counted");
+    // (6) A corrupted mode: re-initialised on the second turn, not the first; its coil cleared only then.
+    at(12000); manualFireNote(64, 3000);             // board 3 ch 2, believed on
+    c3->mode1 = 0x01;                                // AI lost
+    const int reads0 = c3->readAlls; const uint32_t fix0 = g_chipFix;
+    while (c3->readAlls == reads0) at(g_now - T0 + 1);
+    expect(g_chipFix == fix0 && chOn(2) && coilsEnergizedCount() == 1, "first wrong read: nothing re-initialised, the coil still believed on");
+    while (c3->readAlls == reads0 + 1) at(g_now - T0 + 1);
+    expect(g_chipFix == fix0 + 1 && c3->mode1 == 0xA1 && !chOn(2) && coilsEnergizedCount() == 0 && coilsVerifiedOff(),
+           "second wrong read: re-initialised (mode back, every channel off), its coil cleared");
+    // Once wrong, then right: no re-init.
+    SimChip *c2 = chipFor(0x42);
+    c2->prescale = 30;
+    const int r2 = c2->readAlls;
+    while (c2->readAlls == r2) at(g_now - T0 + 1);
+    c2->prescale = PCA9685::prescaleFor(g_pwmFreqHz);
+    while (c2->readAlls < r2 + 3) at(g_now - T0 + 1);
+    expect(g_chipFix == fix0 + 1, "a prescale wrong once, then right: never re-initialised");
+    // (7) Failing reads change nothing; checked writes fall back to the acknowledgement.
+    const uint32_t rd0 = g_i2cReadFailCount, i2cfix0 = g_i2cFix, sf0 = g_strayFix, cf0 = g_chipFix;
+    g_failReadFrom = g_now; g_failReadTo = g_now + 1500;
+    const uint32_t tFail = g_now - T0;
+    setChannel(*c4, 4, 4096); g_strayPlanted = true;
+    chipFor(0x41)->mode1 = 0x31;
+    at(tFail + 100); dispatchNoteOn(60, 64);
+    expect(c3->ch[0] == 2000 && chOn(0), "a strike whose read-back fails stands on its acknowledgement");
+    at(tFail + 300); dispatchNoteOff(60);
+    at(tFail + 310); expect(!chOn(0) && coilsVerifiedOff(), "an OFF whose read-back fails stands on its acknowledgement");
+    at(tFail + 1490);
+    expect(c4->ch[4] != 0 && g_strayFix == sf0 && g_chipFix == cf0 && g_i2cFix == i2cfix0 && g_i2cReadFailCount > rd0,
+           "while every read fails: no stray switched off, no re-init, nothing counted but the failed reads");
+    at(tFail + 3500);
+    expect(c4->ch[4] == 0 && g_chipFix == cf0 + 1, "reads back: the stray off and board 1 re-initialised (two wrong turns)");
+    g_strayPlanted = false;
+    // Off again: no reads at all.
+    g_i2cGuard = false;
+    const int rOff = g_reads;
+    at(tFail + 4000); dispatchNoteOn(60, 64); at(tFail + 4200); dispatchNoteOff(60);
+    at(tFail + 5000);
+    expect(g_reads == rOff, "guard off: no reads");
+    expect(!anyChannelOn() && coilsVerifiedOff(), "all off, verified");
+    char s[240];
+    snprintf(s, sizeof s, "off: %d writes/%d reads for 10 notes  i2cfix=%u strayfix=%u chipfix=%u  owed OFF off at +%u  stray off in %u ms  mode re-init on 2nd turn  failing reads: nothing",
+             offWrites, offReads, g_i2cFix, g_strayFix, g_chipFix, offAt - 8700, strayOff - 9500);
+    return hookResult("guard", s);
+}
+
 int main(int argc, char** argv) {
     std::string sc = argc > 1 ? argv[1] : "rapid";
     initPowerBoards();
@@ -911,6 +1179,12 @@ int main(int argc, char** argv) {
         return scenarioComp();
     } else if (sc == "holddrop") {       // 2.1.7: holdpwm / holdafter
         return scenarioHoldDrop();
+    } else if (sc == "strikewin") {      // 2.1.8: PWM only for the strike
+        return scenarioStrikeWin();
+    } else if (sc == "topfull") {        // 2.1.8: the top step at full
+        return scenarioTopFull();
+    } else if (sc == "guard") {          // 2.1.8: checked writes and the board scrub
+        return scenarioGuard();
     } else if (sc == "health_reprobe") { // a board off the bus: offline at once, back within ~1 s
         return scenarioHealthReprobe();
     }

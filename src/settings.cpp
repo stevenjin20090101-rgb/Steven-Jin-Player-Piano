@@ -133,6 +133,12 @@ void settings_load() {
     }
     step_delay_validate();
 
+    // The hybrid (2.1.8): all off unless saved otherwise; out of range = off.
+    g_strikeWinMs = p.getUShort("strikeWin", 0);
+    if (g_strikeWinMs != 0 && (g_strikeWinMs < STRIKE_WIN_MIN_MS || g_strikeWinMs > STRIKE_WIN_MAX_MS)) g_strikeWinMs = 0;
+    g_topFull  = p.getBool("topFull",  false);
+    g_i2cGuard = p.getBool("i2cGuard", false);
+
     p.end();
     Console.println("[settings] loaded from NVS");
 }
@@ -203,6 +209,9 @@ void settings_save() {
     p.putUShort("holdPwm",    g_holdPwm);
     p.putUShort("holdAfter",  g_holdAfterMs);
     p.putBytes ("stepDly",    g_stepDelay, sizeof(g_stepDelay));
+    p.putUShort("strikeWin",  g_strikeWinMs);         // 2.1.8
+    p.putBool  ("topFull",    g_topFull);
+    p.putBool  ("i2cGuard",   g_i2cGuard);
 
     p.end();
     s_lastSaveMs = millis();
@@ -231,6 +240,8 @@ struct SettingsSnap {
     bool     velSmooth, strikeComp;   // 2.1.7 (strikebypass is live only: never here)
     uint16_t holdPwm, holdAfter;
     uint32_t delayGen;    // g_stepDelayGen: any stepdelay change
+    uint16_t strikeWin;   // 2.1.8
+    bool     topFull, i2cGuard;
 };
 static SettingsSnap s_snap;
 static bool s_snapValid = false;
@@ -270,6 +281,7 @@ static void takeSnap(SettingsSnap &s) {
     s.velSmooth = g_velSmooth; s.strikeComp = g_strikeComp;
     s.holdPwm = g_holdPwm; s.holdAfter = g_holdAfterMs;
     s.delayGen = g_stepDelayGen;
+    s.strikeWin = g_strikeWinMs; s.topFull = g_topFull; s.i2cGuard = g_i2cGuard;
 }
 
 void settings_tick() {

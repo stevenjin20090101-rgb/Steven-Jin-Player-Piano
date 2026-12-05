@@ -127,12 +127,49 @@ static bool s_needOff[8][12] = {{false}};
 static uint32_t s_holdAt[8][12]     = {{0}};
 static uint32_t s_holdAnchor[8][12] = {{0}};
 static uint16_t s_holdFrom[8][12]   = {{0}};
+static uint16_t s_holdTo[8][12]     = {{0}};   // 2.1.8: g_holdPwm, or 4096 (FULL_ON) for the strike window
 static uint8_t  s_holdTries[8][12]  = {{0}};
 static const uint8_t kHoldDropTries = 3;
 
 static inline void cancelHoldDrop(int board_idx, uint8_t semitone) {
     s_holdAt[board_idx][semitone]    = 0;
     s_holdTries[board_idx][semitone] = 0;
+}
+
+// ---- Checked channel writes (2.1.8, the board guard) -------------------------
+// Every channel write the dispatch layer makes goes through here. Guard off:
+// exactly the single write it always was. Guard on: write, read the four
+// registers back, compare (the unused top bits of ON_H/OFF_H masked); on a
+// mismatch write and read again, kCheckedTries attempts in all. A write the
+// chip did not acknowledge fails at once, as before (an OFF stays owed through
+// s_needOff, a strike reports not written). Acknowledged but the read-back
+// itself failed: the acknowledgement stands, as before the guard. Never
+// matched: a failure. Each write that read back wrong at least once counts in
+// g_i2cFix.
+static const uint8_t kCheckedTries = 3;
+
+static bool regsMatch(const uint8_t got[4], const uint8_t want[4]) {
+    return got[0] == want[0] && (got[1] & 0x1F) == (want[1] & 0x1F) &&
+           got[2] == want[2] && (got[3] & 0x1F) == (want[3] & 0x1F);
+}
+
+static bool writeChecked(PowerBoard &b, uint8_t channel, uint16_t value) {
+    if (!g_i2cGuard) return b.chip.setPWM(channel, value);
+    uint8_t want[4];
+    PCA9685::encodePWM(value, want);
+    bool garbled = false;
+    for (uint8_t attempt = 0; attempt < kCheckedTries; attempt++) {
+        if (!b.chip.setPWM(channel, value)) return false;     // not acknowledged: as before
+        uint8_t got[4];
+        if (!b.chip.readChannel(channel, got)) return true;   // acknowledged, read failed: as before
+        if (regsMatch(got, want)) {
+            if (garbled) g_i2cFix++;
+            return true;
+        }
+        garbled = true;                                       // landed wrong: write it again
+    }
+    g_i2cFix++;
+    return false;
 }
 
 // Consecutive tickAutoRelease passes that still had un-cleared OFF failures.
@@ -323,6 +360,11 @@ uint8_t step_keys_calibrated() {
 bool     g_velSmooth   = false;
 uint16_t g_holdPwm     = 0;
 uint16_t g_holdAfterMs = DEFAULT_HOLD_AFTER_MS;
+// The hybrid (2.1.8; power_boards.h), all off by default.
+uint16_t g_strikeWinMs = 0;
+bool     g_topFull     = false;
+bool     g_i2cGuard    = false;
+uint32_t g_i2cFix = 0, g_strayFix = 0, g_chipFix = 0;
 
 // A note's place on its key's loudness row, before any flurry lift. The band is
 // 2.1.5's: velocity, velmult and the master volume cut into N equal bands (no
@@ -390,7 +432,12 @@ static uint32_t stepPwmFor(uint8_t midi_note, uint8_t velocity, bool *calibrated
         // Snapping (2.1.5): the lift is a band, then the band is mapped.
         int band = p.band;
         if (flurry && band < N - 1) band++;        // a flurry: one step, never more
-        if (r) return r->pwm[bandToIndex(band, N, r->n)];
+        if (r) {
+            const uint32_t i = bandToIndex(band, N, r->n);
+            if (g_topFull && i == r->n - 1u) return 4095;   // 2.1.8: the top step at full
+            return r->pwm[i];
+        }
+        if (g_topFull && band == N - 1) return 4095;
         t = (float)band / (float)(N - 1);
     } else {
         // Smooth (2.1.7): the straight line between the two neighbouring points.
@@ -399,6 +446,7 @@ static uint32_t stepPwmFor(uint8_t midi_note, uint8_t velocity, bool *calibrated
         if (flurry) x += last / (float)(N - 1);
         if (x > last) x = last;
         if (x < 0.0f) x = 0.0f;
+        if (g_topFull && x > last - 0.5f) return 4095;      // 2.1.8: within half a step of the top
         if (r) {
             const int i = (int)x;
             if (i >= r->n - 1) return r->pwm[r->n - 1];
@@ -550,19 +598,31 @@ static bool fireNoteOnNow(uint8_t midi_note, uint8_t velocity) {
     }
 
     uint32_t now = millis();
-    bool wrote = b.chip.setPWM(channel, (uint16_t)pwm);
+    bool wrote = writeChecked(b, channel, (uint16_t)pwm);   // 2.1.8: read back with the guard on
     armOnAt(idx, semitone, now);        // arm auto-release watchdog — keeps the
                                         // older anchor if the coil is already ON
                                         // (see the s_onAt anchoring rule)
-    // Hold drop (2.1.7): a landed strike above holdpwm is lowered to it once,
-    // holdafter ms from now. A new strike always replaces the previous plan
-    // (a fast repeat gets a fresh drop); one at or below holdpwm, a failed
-    // write or Full Power leaves none.
-    if (wrote && !g_fullPowerMode && g_holdPwm > 0 && pwm > g_holdPwm) {
-        uint32_t at = now + g_holdAfterMs;
+    // The after-strike rewrite. Strike window (2.1.8): a landed strike below
+    // full goes to FULL_ON once, strikewin ms from now; while the window is on
+    // the hold drop is not scheduled. Hold drop (2.1.7): a landed strike above
+    // holdpwm is lowered to it once, holdafter ms from now. A new strike always
+    // replaces the previous plan (a fast repeat gets a fresh one); a failed
+    // write, Full Power, or a strike with nothing to change leaves none.
+    uint16_t rewriteTo = 0;
+    uint32_t rewriteAfter = 0;
+    if (wrote && !g_fullPowerMode) {
+        if (g_strikeWinMs > 0) {
+            if (pwm < 4095) { rewriteTo = 4096; rewriteAfter = g_strikeWinMs; }
+        } else if (g_holdPwm > 0 && pwm > g_holdPwm) {
+            rewriteTo = g_holdPwm; rewriteAfter = g_holdAfterMs;
+        }
+    }
+    if (rewriteTo != 0) {
+        uint32_t at = now + rewriteAfter;
         s_holdAt[idx][semitone]     = at ? at : 1;
         s_holdAnchor[idx][semitone] = s_onAt[idx][semitone];
         s_holdFrom[idx][semitone]   = (uint16_t)pwm;
+        s_holdTo[idx][semitone]     = rewriteTo;
         s_holdTries[idx][semitone]  = 0;
     } else {
         cancelHoldDrop(idx, semitone);
@@ -608,7 +668,7 @@ static bool tryChannelOff(int board_idx, uint8_t semitone) {
     auto& b = powerBoards[board_idx];
     if (!b.connected) return false;
     cancelHoldDrop(board_idx, semitone);   // 2.1.7: an OFF attempt ends any hold drop
-    bool ok = b.chip.setPWM(kKeyToChannel[semitone], 0);
+    bool ok = writeChecked(b, kKeyToChannel[semitone], 0);   // 2.1.8: with the guard, verified by read-back
     if (ok) {
         s_onAt[board_idx][semitone]   = 0;
         s_needOff[board_idx][semitone] = false;
@@ -953,7 +1013,8 @@ void tickChipHealth() {
     }
 }
 
-// Hold drop (2.1.7): rewrite each due coil to g_holdPwm, once. Only onto a coil
+// The after-strike rewrite: the hold drop (2.1.7, to g_holdPwm) or the strike
+// window (2.1.8, to FULL_ON), once. Only onto a coil
 // still believed ON from the same energize (same s_onAt anchor), with no OFF
 // owed, on a board that answers, outside a firmware update, with Full Power
 // off and holdpwm still below the strike — anything else cancels the drop. The
@@ -964,17 +1025,102 @@ static void tickHoldDrop(uint32_t now) {
         auto& b = powerBoards[i];
         for (uint8_t s = 0; s < 12; s++) {
             if (s_holdAt[i][s] == 0 || (int32_t)(now - s_holdAt[i][s]) < 0) continue;
-            const bool ok = b.connected && !s_energizeInhibit && !g_fullPowerMode &&
-                            g_holdPwm > 0 && g_holdPwm < s_holdFrom[i][s] &&
+            // Still wanted: the strike window still on (to FULL_ON), or the
+            // hold drop still on and still below the strike (to holdpwm).
+            const bool window = (s_holdTo[i][s] == 4096);
+            const uint16_t to = window ? 4096 : g_holdPwm;    // the hold drop: holdpwm as it is now (2.1.7)
+            const bool wanted = window ? (g_strikeWinMs > 0)
+                                       : (g_holdPwm > 0 && g_holdPwm < s_holdFrom[i][s]);
+            const bool ok = wanted && b.connected && !s_energizeInhibit && !g_fullPowerMode &&
                             s_onAt[i][s] != 0 && s_onAt[i][s] == s_holdAnchor[i][s] &&
                             !s_needOff[i][s];
             if (!ok) { cancelHoldDrop(i, (uint8_t)s); continue; }
-            if (b.chip.setPWM(kKeyToChannel[s], g_holdPwm)) {
+            if (writeChecked(b, kKeyToChannel[s], to)) {
                 cancelHoldDrop(i, (uint8_t)s);                       // done: once per strike
             } else if (++s_holdTries[i][s] >= kHoldDropTries) {
                 cancelHoldDrop(i, (uint8_t)s);                       // the coil stays at its strike level
             }
         }
+    }
+}
+
+// ---- The board scrub (2.1.8, the board guard) ---------------------------------
+// A PCA9685 that takes a garbled message can switch on outputs nobody asked
+// for, or change its own mode, and it keeps answering: tickChipHealth() never
+// notices. With the guard on, every kScrubPeriodMs this reads one online board
+// (round robin, ~0.7 s a turn for seven) and:
+//   - switches OFF, through the checked path, any wired channel believed OFF
+//     (no s_onAt, no s_needOff, no pending rewrite) whose registers are not
+//     FULL_OFF, and any unwired channel that is not FULL_OFF. One bad read is
+//     enough: the only action is an OFF.
+//   - re-initialises a board whose MODE1 (RESTART ignored), MODE2 or prescale
+//     is not what begin()/setPWMFrequency() set, on the SECOND turn in a row it
+//     reads wrong — never on one read alone, mid-song. As tickChipHealth does
+//     for a board that comes back: begin(), the frequency, and only after
+//     begin() succeeded that board's s_onAt/s_needOff/rewrites cleared.
+//   - does nothing when a read fails (the health check owns boards that stop
+//     answering).
+// It never energizes anything, so it runs during an update too.
+static const uint32_t kScrubPeriodMs = 100;
+static uint8_t s_scrubBadMode[8] = {0};   // turns in a row this board's mode read wrong
+
+static int semitoneForChannel(uint8_t ch) {
+    for (uint8_t s = 0; s < 12; s++) if (kKeyToChannel[s] == ch) return s;
+    return -1;   // unwired (7..10)
+}
+
+void tickBoardScrub(uint32_t now) {
+    static uint32_t s_lastScrubMs = 0;
+    static int      s_next = 0;
+    if (!g_i2cGuard) { memset(s_scrubBadMode, 0, sizeof(s_scrubBadMode)); return; }
+    if (now - s_lastScrubMs < kScrubPeriodMs) return;
+    s_lastScrubMs = now;
+    int i = -1;
+    for (int k = 0; k < kNumPowerBoards; k++) {
+        const int j = (s_next + k) % kNumPowerBoards;
+        if (powerBoards[j].connected) { i = j; break; }
+    }
+    if (i < 0) return;
+    s_next = (i + 1) % kNumPowerBoards;
+    auto &b = powerBoards[i];
+
+    uint8_t mode[2], leds[64];
+    if (!b.chip.readAll(mode, leds)) return;
+
+    // Outputs that should not be on.
+    for (uint8_t ch = 0; ch < 16; ch++) {
+        if (leds[4 * ch + 3] & PCA9685Reg::FULL_OFF) continue;    // FULL_OFF wins over everything
+        const int st = semitoneForChannel(ch);
+        if (st >= 0 && (s_onAt[i][st] != 0 || s_needOff[i][st] || s_holdAt[i][st] != 0)) continue;
+        if (st >= 0) tryChannelOff(i, (uint8_t)st);   // a failed OFF stays owed (s_needOff)
+        else         writeChecked(b, ch, 0);
+        g_strayFix++;
+        Serial.printf("[guard] board %d (0x%02X) ch %u was on behind the firmware's back: switched off\n",
+                      i, b.chip.address(), (unsigned)ch);
+    }
+
+    // The chip's own configuration.
+    uint8_t ps = 0;
+    if (!b.chip.readPrescale(&ps)) return;
+    const bool modeOk = (uint8_t)(mode[0] & ~PCA9685Reg::MODE1_RESTART) ==
+                            (PCA9685Reg::MODE1_AI | PCA9685Reg::MODE1_ALLCALL) &&
+                        mode[1] == 0x04 && ps == PCA9685::prescaleFor(g_pwmFreqHz);
+    if (modeOk) { s_scrubBadMode[i] = 0; return; }
+    if (++s_scrubBadMode[i] < 2) {
+        Serial.printf("[guard] board %d (0x%02X) mode reads wrong (MODE1=%02X MODE2=%02X PRE_SCALE=%u): checking again next turn\n",
+                      i, b.chip.address(), mode[0], mode[1], (unsigned)ps);
+        return;
+    }
+    if (b.chip.begin()) {
+        b.chip.setPWMFrequency(g_pwmFreqHz);
+        for (uint8_t s = 0; s < 12; s++) { s_onAt[i][s] = 0; s_needOff[i][s] = false; cancelHoldDrop(i, s); }
+        s_scrubBadMode[i] = 0;
+        g_chipFix++;
+        Serial.printf("[guard] board %d (0x%02X) mode wrong two turns in a row: re-initialised (all off)\n",
+                      i, b.chip.address());
+    } else {
+        s_scrubBadMode[i] = 1;   // the model stays armed; tried again on its next wrong turn
+        Serial.printf("[guard] board %d (0x%02X) re-init FAILED: its coils stay owed\n", i, b.chip.address());
     }
 }
 
@@ -1343,7 +1489,7 @@ bool manualFire(uint8_t board_idx, uint8_t channel, uint16_t pwm) {
     if (semitone < 0) {
         // Unmapped channel (7-10): never leave it energized. Force off and
         // reject any attempt to drive it.
-        b.chip.setPWM(channel, 0);
+        writeChecked(b, channel, 0);
         if (pwm != 0) {
             Serial.printf("[fire] REFUSED ch %u (unwired, no watchdog slot)\n", channel);
             return false;
@@ -1360,7 +1506,7 @@ bool manualFire(uint8_t board_idx, uint8_t channel, uint16_t pwm) {
         return true;
     }
     cancelHoldDrop(board_idx, (uint8_t)semitone);      // 2.1.7: no hold drop on a manual strike
-    bool wrote = b.chip.setPWM(channel, pwm);
+    bool wrote = writeChecked(b, channel, pwm);
     armOnAt(board_idx, (uint8_t)semitone, millis());   // arm watchdog (anchor kept if already ON)
     if (wrote) s_needOff[board_idx][semitone] = false; // a LANDED energize supersedes any
                                                        // pending-off; a failed one must not
@@ -1456,7 +1602,7 @@ void testSweepAllBoards() {
             uint8_t ch = kKeyToChannel[semitone];
             Serial.printf("[test]     %-2s → PCA9685 ch %2u\n",
                           kNoteNames[semitone], ch);
-            b.chip.setPWM(ch, g_sweepStrikePWM);
+            writeChecked(b, ch, g_sweepStrikePWM);
             armOnAt(i, semitone, millis());   // arm the hold watchdog (rule 3), landed or not
             delay(SWEEP_STRIKE_MS);
             // Redundant release: FULL_OFF twice with a small gap, each through

@@ -180,6 +180,39 @@ float step_row_position(uint8_t midi_note, uint8_t velocity);
 extern uint16_t g_holdPwm;       // 0 = off, else HOLD_PWM_MIN..4095
 extern uint16_t g_holdAfterMs;   // HOLD_AFTER_MIN_MS..HOLD_AFTER_MAX_MS
 
+// ---- The hybrid (2.1.8), all off by default ------------------------------------
+// PWM switches each sounding coil ~1,500 times a second; every edge kicks the
+// shared wiring and I2C messages sent meanwhile can arrive garbled. Full power
+// wherever it can be, PWM only where a soft note needs it.
+//
+// Strike window (`strikewin`): with Full Power off and g_strikeWinMs W > 0, a
+// note struck by the dispatcher below full (PWM under 4095) is rewritten to
+// FULL_ON once, W ms after its strike, if it is still on: the loudness is set
+// while the hammer is thrown, then the key is held without switching. It is
+// the hold drop's rewrite with another target, under the same rules (no anchor
+// or ceiling moves, skipped while inhibited, three tries, cancelled by any OFF
+// or re-strike, never for fire/rawnote/calstrike/sweep). While W > 0 the
+// holdpwm drop is not scheduled: the window takes precedence.
+#define STRIKE_WIN_MIN_MS 40
+#define STRIKE_WIN_MAX_MS 300
+extern uint16_t g_strikeWinMs;   // 0 = off, else STRIKE_WIN_MIN_MS..STRIKE_WIN_MAX_MS
+// Top step at full (`topfull`): with Full Power off, step mode and this on, a
+// note at the top of its row (snapped: the last step; smooth: within half a
+// step of it; no row: the top band, or t above 1 - 0.5 / (N - 1)) strikes at
+// 4095 (FULL_ON) instead of the row's top PWM. After the flurry lift, before
+// per-key force.
+extern bool     g_topFull;
+// The board guard (`i2cguard`): every channel write the dispatch layer makes
+// is read back and corrected (three attempts; a failed read falls back to the
+// write's acknowledgement), and tickBoardScrub() reads one online board every
+// 100 ms: outputs that should be off are switched off; a MODE1/MODE2/prescale
+// that reads wrong two turns in a row gets the board re-initialised. Counters
+// since boot: writes that needed correcting, stray outputs switched off, boards
+// re-initialised.
+extern bool     g_i2cGuard;
+extern uint32_t g_i2cFix, g_strayFix, g_chipFix;
+void tickBoardScrub(uint32_t now);   // from loop(), next to tickChipHealth()
+
 // One calibration strike (2.1.5): this key at a raw PWM (1..4096) for `ms`,
 // then the verified OFF, through manualFireNote() — the hold watchdog, the
 // update inhibit and the verified-OFF retry all apply. Refused (false, nothing

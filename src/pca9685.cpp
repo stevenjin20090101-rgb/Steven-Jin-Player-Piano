@@ -22,6 +22,7 @@ void wire_lock_init() {
 // status output + heartbeat so an EMI storm is visible in the logs instead
 // of just "feeling laggy".
 uint32_t g_i2cFailCount = 0;
+uint32_t g_i2cReadFailCount = 0;   // 2.1.8: reads, apart from the writes
 
 // Classic I²C bus-recovery dance. A slave can hold SDA low after a
 // botched transaction (e.g., we crashed mid-write); the bus is then
@@ -137,6 +138,37 @@ bool PCA9685::begin() {
     return ok;
 }
 
+// Register pointer, repeated start, n bytes back (MODE1.AI walks the pointer).
+// No recovery dance and no retry: a read only ever informs, and the guard
+// treats a failed read as "nothing learned" (2.1.8).
+bool PCA9685::readRegs(uint8_t reg, uint8_t *out, uint8_t n) {
+    WireGuard guard;
+    PCA_BUS.beginTransmission(_addr);
+    PCA_BUS.write(reg);
+    if (PCA_BUS.endTransmission(false) != 0) { g_i2cReadFailCount++; return false; }
+    const uint8_t got = PCA_BUS.requestFrom(_addr, n);
+    if (got != n) {
+        while (PCA_BUS.available()) PCA_BUS.read();
+        g_i2cReadFailCount++;
+        return false;
+    }
+    for (uint8_t i = 0; i < n; i++) out[i] = (uint8_t)PCA_BUS.read();
+    return true;
+}
+
+bool PCA9685::readChannel(uint8_t channel, uint8_t out[4]) {
+    if (channel >= 16) return false;
+    return readRegs(PCA9685Reg::LED0_ON_L + 4 * channel, out, 4);
+}
+
+bool PCA9685::readAll(uint8_t mode[2], uint8_t leds[64]) {
+    return readRegs(PCA9685Reg::MODE1, mode, 2) && readRegs(PCA9685Reg::LED0_ON_L, leds, 64);
+}
+
+bool PCA9685::readPrescale(uint8_t *ps) {
+    return readRegs(PCA9685Reg::PRE_SCALE, ps, 1);
+}
+
 bool PCA9685::isConnected() {
     WireGuard guard;
     PCA_BUS.beginTransmission(_addr);
@@ -148,25 +180,10 @@ bool PCA9685::setPWM(uint8_t channel, uint16_t value) {
     uint8_t base = PCA9685Reg::LED0_ON_L + 4 * channel;
     uint8_t buf[4];
 
-    if (value == 0) {
-        // Hard off: FULL_OFF bit, ignores ON/OFF compare values.
-        buf[0] = 0x00;                  // ON_L
-        buf[1] = 0x00;                  // ON_H
-        buf[2] = 0x00;                  // OFF_L
-        buf[3] = PCA9685Reg::FULL_OFF;  // OFF_H = 0x10
-    } else if (value >= 4095) {
-        // Hard on: FULL_ON bit (ON_H bit 4).
-        buf[0] = 0x00;                  // ON_L
-        buf[1] = 0x10;                  // ON_H FULL_ON
-        buf[2] = 0x00;                  // OFF_L
-        buf[3] = 0x00;                  // OFF_H
-    } else {
-        // Variable PWM: rising edge at count 0, falling edge at `value`.
-        buf[0] = 0x00;                       // ON_L
-        buf[1] = 0x00;                       // ON_H
-        buf[2] = value & 0xFF;               // OFF_L
-        buf[3] = (value >> 8) & 0x0F;        // OFF_H
-    }
+    // 0: FULL_OFF (OFF_H bit 4, ignores the compare values). >= 4095:
+    // FULL_ON (ON_H bit 4). Else rising edge at count 0, falling at `value`.
+    // One encoder, shared with the board guard's read-back (pca9685.h).
+    encodePWM(value, buf);
     // Return the I²C success flag. For OFF writes (value==0) the caller MUST
     // check this: a failed OFF leaves the coil energized, so the watchdog
     // slot must stay armed until a confirmed-successful OFF lands.
@@ -195,12 +212,7 @@ bool PCA9685::allOff() {
 // resumes cleanly.
 bool PCA9685::setPWMFrequency(uint16_t hz) {
     using namespace PCA9685Reg;
-    if (hz < 24)   hz = 24;
-    if (hz > 1526) hz = 1526;
-    uint32_t ps = (25000000UL / (4096UL * hz)) - 1;
-    if (ps < 3)   ps = 3;
-    if (ps > 255) ps = 255;
-    uint8_t prescale = (uint8_t)ps;
+    const uint8_t prescale = prescaleFor(hz);   // shared with the board guard (pca9685.h)
 
     // SLEEP=1, AI=1, ALLCALL=1 — required to write PRE_SCALE
     if (!writeReg(MODE1, MODE1_AI | MODE1_SLEEP | MODE1_ALLCALL)) return false;

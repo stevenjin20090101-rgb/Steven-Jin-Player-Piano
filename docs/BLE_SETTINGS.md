@@ -145,6 +145,10 @@ Read-only facts are prefixed `!`. Exact list and order:
 !strikelag=<ms>                     (the strike-delay lag in force now; 0 when compensation is not in force)
 !delaykeys=0..128                   (keys holding a strike-delay row)
 !calat=<ms>                         (the controller's millis() at the last calstrike that landed; 0 before any; from 2.1.7)
+!hybridproto=1                      (strikewin, topfull and i2cguard exist, from 2.1.8)
+!i2cfix=<n>                         (coil writes the board guard read back wrong and wrote again, since boot)
+!strayfix=<n>                       (outputs the guard's scrub found on behind the firmware's back and switched off, since boot)
+!chipfix=<n>                        (boards the scrub re-initialised for a wrong mode or prescale, since boot)
 leds=0|1
 ledmode=0..3
 ledbright=0..255
@@ -175,6 +179,9 @@ strikecomp=0|1
 holdpwm=0|200..4095
 holdafter=20..500
 strikebypass=0|1
+strikewin=0|40..300
+topfull=0|1
+i2cguard=0|1
 velmult=0.10..5.00
 min=0..4095
 minblack=0..4095
@@ -434,6 +441,55 @@ the note is held, not after the release), but the bus load is the same, so it st
 `status` adds two lines: `  pianist (2.1.7): velsmooth=… strikecomp=… lag=… ms in force (rows give …, … keys)
 waiting=…` and `  hold drop: …`.
 
+**The hybrid (2.1.8)** (2026-12-05; `!hybridproto`, `!i2cfix`, `!strayfix` and `!chipfix` follow `!calat`; `strikewin`,
+`topfull` and `i2cguard` follow `strikebypass` in `dump`). Three switches, **all off by default**: with every one at its
+default 2.1.8 plays exactly as 2.1.7. All are saved (NVS `strikeWin`, `topFull`, `i2cGuard`) and trusted-only on a
+claimed piano, like every write.
+
+Why. On 2026-12-05 Steven ran the Brooks piano with Full power off (the calibrated loudness steps, which strike and
+hold every note on PWM). The boards crashed: they stopped working and a whole board's channel lights glowed. With Full
+power on it never crashes. The cause is the one known since October: PWM switches each sounding coil about 1,500 times a
+second, every edge kicks the shared wiring, and I2C messages sent meanwhile arrive garbled. A PCA9685 that takes a
+garbled message can switch on outputs nobody asked for, or change its own mode, and it stays that way. The firmware only
+noticed a board that stops answering; a board that answers but holds the wrong state went unnoticed.
+
+Steven asked for a hybrid: full power wherever it can be, PWM only where a soft note needs it.
+
+- `strikewin 0|40..300` — PWM only for the strike. A note's loudness is decided while the hammer is thrown, in about
+  the first tenth of a second. With `fullpower=0` and `strikewin` W above 0, a note struck below full (PWM under 4095)
+  is rewritten to FULL_ON once, W ms after its strike, if it is still on, and held from then on as Full power holds
+  it, with no switching. The listening calibration strikes for 100 ms, so `strikewin 100` reproduces each measured
+  level. The rules are the hold drop's: it never moves the hold watchdog's anchor or any ceiling, is skipped during an
+  update, is tried three times at most (then the note stays on PWM), is cancelled by anything that turns the coil off
+  or strikes it again (a new strike gets its own window), and is never applied to `fire`, `rawnote`, `calstrike` or
+  the sweep. **It takes precedence over `holdpwm`**: while `strikewin` is above 0 the hold drop is not scheduled. A
+  strike already at full gets none. Replies `  strikewin = 100 ms: a soft key goes to full power 100 ms after its
+  strike` (` (holdpwm not used while this is on)` added when `holdpwm` is set, ` (shows once fullpower is 0)` under
+  Full Power), `  strikewin = 0: a key is held at its strike level`. Refusal `  strikewin out of range (0 or 40..300 ms)`.
+- `topfull 0|1` — the loudest step at plain full power. A calibrated key's top step is the softest PWM within 1 dB
+  of its loudest, usually well under 4095, so even loud notes switched. With `fullpower=0`, `velsteps` 2..8 and
+  `topfull=1`, a note at the top of its row strikes at 4095 (FULL_ON) instead of the row's top PWM: snapping, the
+  band that maps to the last step; with `velsmooth=1`, any position within half a step of the top; a key with no row,
+  the top band (or within half a band of the top, smooth). After the flurry lift, before per-key force; everything
+  below the top is unchanged. Replies `  topfull = 1: the top loudness step strikes at full power` (` (shows with
+  fullpower 0 and velsteps 2..8)` added when it cannot act), `  topfull = 0: the top step strikes at its own PWM`.
+  Refusal `  topfull out of range (0 or 1)`.
+- `i2cguard 0|1` — read back what was written, and look for outputs that should not be on. With it on, every coil
+  write (strike, OFF, the after-strike rewrite, `fire`, `rawnote`, the sweep) is read back; a write that landed wrong
+  is written and read again, three attempts in all, and counted in `!i2cfix`. An OFF that never reads back right
+  stays owed and is retried every 10 ms, as a failed OFF always was; if the read-back itself fails, the write's
+  acknowledgement stands, as before. A scrub reads one board every 100 ms (each board about every 0.7 s): an output
+  the firmware believes off that is not off, or any unwired output that is not off, is switched off at once
+  (`!strayfix`); a board whose mode or PWM frequency register reads wrong on two turns in a row is re-initialised
+  (every channel off, `!chipfix`) — never on one read alone. A failed read changes nothing. The scrub only ever
+  switches off, so it runs during an update too. Replies `  i2cguard = 1: every coil write is read back, and the
+  boards are scrubbed for stray outputs`, `  i2cguard = 0: writes as before, no read-back`. Refusal
+  `  i2cguard out of range (0 or 1)`. Cost at 400 kHz: about 0.16 ms more bus time per checked write, about 1.8 ms
+  per scrub turn (one board), about 1.8 % of the bus.
+
+`status` adds `  hybrid (2.1.8): strikewin=… topfull=… i2cguard=… fixed: writes=… strays=… chips=… readfails=…`
+(`readfails` counts failed reads, kept apart from `!i2cfails`, which still counts only failed writes).
+
 **`get <name>`** prints the single `name=value` line for any name in the list above
 (including the `!` facts), or `  unknown setting` for anything else. The name may be given
 with or without its `!`; a fact is always answered as `!name=value` (`get fw` and
@@ -460,7 +516,7 @@ commands `status`, `dump`, `get`, `help`, `?`, `off`, `broadcast`, `panic`, `sav
 (from 2.1.5), `stepdelay` (from 2.1.7), and the presets `soft`, `cinematic`, `expressive`, `snappy`. A line's command is its
 first word, compared exactly. The tunables added since 2.1.2 (`ledcolor`, `ledtint`, `ledfade`,
 `ledambient`, `ledrest`, `velsteps`, and from 2.1.7 `velsmooth`, `strikecomp`, `holdpwm`, `holdafter`,
-`strikebypass`) are in `dump`, so they are allowed with the rest. `softrelease`,
+`strikebypass`, and from 2.1.8 `strikewin`, `topfull`, `i2cguard`) are in `dump`, so they are allowed with the rest. `softrelease`,
 `releasepwm` and `releasems` (removed in 2.1.4) stay allowed only so they answer `  unknown — …`
 rather than this refusal. The list in code is `kAllowed` in `src/ble_console.cpp`.
 

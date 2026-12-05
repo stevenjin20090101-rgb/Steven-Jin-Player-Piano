@@ -174,6 +174,7 @@ static const char *const kAllowed[] = {
     "boardaddr",                                  // 2.1.6: a board at another address
     "velsmooth", "strikecomp", "stepdelay",       // 2.1.7: playing like a pianist
     "holdpwm", "holdafter", "strikebypass",       // 2.1.7 (strikebypass: live only)
+    "strikewin", "topfull", "i2cguard",           // 2.1.8: the hybrid
     "dimsecs", "dimfloor", "keyviz", "fullpower", "volume", "velcurve", "velmult",
     "min", "minblack", "max", "humanvel", "humantime", "burstgap", "burstboost",
     "minstrike", "isostrike", "isogap", "gap", "hold", "restrike",

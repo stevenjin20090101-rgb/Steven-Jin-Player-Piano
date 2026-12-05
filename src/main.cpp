@@ -1167,6 +1167,9 @@ static void printHelp() {
         "    strikebypass 0|1         1 = no strike delay while playing live (never saved)\n"
         "    holdpwm 0|200..4095      lower a struck coil to this PWM after holdafter ms (0 = off)\n"
         "    holdafter <20..500>      ms after the strike for the holdpwm drop\n"
+        "    strikewin 0|40..300      PWM only for the strike, then FULL_ON after N ms (0 = off)\n"
+        "    topfull 0|1              1 = the top loudness step strikes at full power\n"
+        "    i2cguard 0|1             1 = read back every coil write; scrub boards for stray outputs\n"
         "    boardaddr [<b> <hex>|default]  a board answers at another address (its switch is stuck)\n"
         "    humanvel <0..30>         random velocity scatter (stops machine-identical notes)\n"
         "    humantime <0..40>        random note-on scatter in ms (chord roll)\n"
@@ -1227,6 +1230,10 @@ static void printStatus() {
     if (g_holdPwm > 0) Console.printf("  hold drop: to %u, %u ms after each strike%s\n", (unsigned)g_holdPwm,
                                       (unsigned)g_holdAfterMs, g_fullPowerMode ? " (not with Full Power)" : "");
     else               Console.println("  hold drop: off (holdpwm 0)");
+    Console.printf("  hybrid (2.1.8): strikewin=%u ms%s  topfull=%d  i2cguard=%d  fixed: writes=%lu strays=%lu chips=%lu  readfails=%lu\n",
+                   (unsigned)g_strikeWinMs, g_strikeWinMs ? " (holdpwm not used)" : " (off)",
+                   g_topFull ? 1 : 0, g_i2cGuard ? 1 : 0, (unsigned long)g_i2cFix,
+                   (unsigned long)g_strayFix, (unsigned long)g_chipFix, (unsigned long)g_i2cReadFailCount);
     Console.printf("  freq=%u Hz   fullpower=%s   gap=%lu ms   minstrike=%lu ms\n",
                    g_pwmFreqHz, g_fullPowerMode ? "ON" : "OFF",
                    (unsigned long)g_minRetriggerGapMs,
@@ -1486,6 +1493,12 @@ static const SettingRow kSettingRows[] = {
     FACT_ROW("delaykeys",     "%u", (unsigned)step_delay_keys()),
     // The controller's millis() at the last calstrike that landed (0: none yet).
     FACT_ROW("calat",         "%lu", (unsigned long)s_calStrikeAtMs),
+    // strikewin / topfull / i2cguard exist (docs/BLE_SETTINGS.md, 2.1.8), and
+    // the board guard's counters since boot.
+    FACT_ROW("hybridproto",   "%d", 1),
+    FACT_ROW("i2cfix",        "%lu", (unsigned long)g_i2cFix),
+    FACT_ROW("strayfix",      "%lu", (unsigned long)g_strayFix),
+    FACT_ROW("chipfix",       "%lu", (unsigned long)g_chipFix),
     BOOL_ROW("leds",        g_ledsEnabled),
     INT_ROW ("ledmode",     appState.ledMode),
     INT_ROW ("ledbright",   appState.ledBrightness),
@@ -1520,6 +1533,9 @@ static const SettingRow kSettingRows[] = {
     INT_ROW ("holdpwm",     g_holdPwm),
     INT_ROW ("holdafter",   g_holdAfterMs),
     BOOL_ROW("strikebypass", g_strikeBypass),     // 2.1.7: live only, never saved
+    INT_ROW ("strikewin",   g_strikeWinMs),       // 2.1.8
+    BOOL_ROW("topfull",     g_topFull),
+    BOOL_ROW("i2cguard",    g_i2cGuard),
     DEC_ROW ("velmult",     g_velocityMult),
     INT_ROW ("min",         g_minStrikePWM),       // minwhite is the same variable
     INT_ROW ("minblack",    g_minStrikePWMBlack),
@@ -2335,6 +2351,32 @@ static void handleLine(char *line, ConsoleSource source) {
         }
         g_holdAfterMs = (uint16_t)v;
         Console.printf("  holdafter = %ld ms%s\n", v, g_holdPwm ? "" : " (holdpwm is 0: no drop)");
+    } else if (!strncmp(line, "strikewin ", 10)) {
+        // 2.1.8: PWM only while the hammer is thrown, then FULL_ON (power_boards.h).
+        long v;
+        if (!parseLongIn(line + 10, 0, STRIKE_WIN_MAX_MS, &v) || (v != 0 && v < STRIKE_WIN_MIN_MS)) {
+            Console.println("  strikewin out of range (0 or 40..300 ms)");
+            return;
+        }
+        g_strikeWinMs = (uint16_t)v;
+        if (v == 0) Console.println("  strikewin = 0: a key is held at its strike level");
+        else Console.printf("  strikewin = %ld ms: a soft key goes to full power %ld ms after its strike%s%s\n", v, v,
+                            g_holdPwm ? " (holdpwm not used while this is on)" : "",
+                            g_fullPowerMode ? " (shows once fullpower is 0)" : "");
+    } else if (!strncmp(line, "topfull ", 8)) {
+        long v;
+        if (!parseLongIn(line + 8, 0, 1, &v)) { Console.println("  topfull out of range (0 or 1)"); return; }
+        g_topFull = (v != 0);
+        Console.printf("  topfull = %ld: %s%s\n", v,
+                       v ? "the top loudness step strikes at full power" : "the top step strikes at its own PWM",
+                       (v && (g_fullPowerMode || g_velSteps < 2)) ? " (shows with fullpower 0 and velsteps 2..8)" : "");
+    } else if (!strncmp(line, "i2cguard ", 9)) {
+        long v;
+        if (!parseLongIn(line + 9, 0, 1, &v)) { Console.println("  i2cguard out of range (0 or 1)"); return; }
+        g_i2cGuard = (v != 0);
+        Console.printf("  i2cguard = %ld: %s\n", v,
+                       v ? "every coil write is read back, and the boards are scrubbed for stray outputs"
+                         : "writes as before, no read-back");
     } else if (!strncmp(line, "calstrike ", 10)) {
         // The app's listening calibration (2.1.5): one strike at a raw PWM for
         // CAL_STRIKE_MS, then the verified OFF; one at a time, CAL_STRIKE_GAP_MS apart.
@@ -3075,6 +3117,7 @@ void loop() {
     // per board) and self-healing if EMI from heavy PWM activity ever browns
     // a chip out.
     if (!i2c_wave_active()) tickChipHealth();   // not while the signal test holds the bus
+    if (!i2c_wave_active()) tickBoardScrub(millis());   // 2.1.8: nothing with i2cguard 0
 
     // Drain anything typed in the serial console (PWM tuning commands).
     pollSerial();
