@@ -1095,6 +1095,13 @@ def main(argv=None) -> int:
     minutes = estimate_minutes(tests, keys_t1, keys_rest, len(ts_keys(args)))
     print(f"Solenoid bench, {profile} profile: tests {','.join(tests)}, about {minutes:.0f} minutes.")
     print(f"Controller {port}; microphone: {args.audio_device or 'the system input'}.")
+    # The tablet's power watches don't know about strikes sent over USB: they see
+    # the supply draw with no note sent, cut the 24 V as a fault and start a
+    # 10-minute cool-down. Said every time, --yes or not.
+    print("BEFORE YOU START: the tablet would read these strikes as a power fault and cut the 24 V.")
+    print("  On the tablet: Piano > Power plug > switch OFF \"Switch the 24 V with the plug\",")
+    print("  and plug the 24 V supply straight into the wall. Stay at the piano while this runs:")
+    print("  the smart plug is not protecting it. Switch that setting back ON when the bench ends.")
     if not args.yes:
         print("The piano will strike its own keys. Keep hands clear of the keys and the action,")
         print("and keep the room as quiet as you can. Ctrl-C stops it safely at any time.")
@@ -1132,6 +1139,8 @@ def main(argv=None) -> int:
         if bench is not None:
             write_outputs(bench, out_dir, vars(args))
         link.close()
+        print("NOW: put the 24 V supply back on the smart plug and switch")
+        print("  Piano > Power plug > \"Switch the 24 V with the plug\" back ON.")
     return code
 
 

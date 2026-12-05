@@ -13,6 +13,14 @@ drift. A USB cable to the controller, the Mac's microphone near the strings. Eve
 
 macOS asks for microphone permission for the Terminal the first time.
 
+## Before a real run: the tablet's power watch
+
+The tablet watches the 24 V supply's draw and cuts it when a coil draws with no note sent. Strikes sent over
+USB are exactly that, so with the tablet connected the bench would trip a fault cut and a 10-minute cool-down.
+For the bench only: on the tablet, Piano › Power plug › switch off "Switch the 24 V with the plug", and plug the
+supply straight into the wall. The smart plug then protects nothing, so stay at the piano, and switch the setting
+back on (supply back on the plug) as soon as the bench ends. The bench prints both reminders.
+
 ## Run
 
     .venv/bin/python bench.py --quick              # 12 keys, every test; TS on all 84 (about 19 min)
