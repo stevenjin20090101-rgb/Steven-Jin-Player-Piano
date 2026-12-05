@@ -1411,6 +1411,13 @@ static void rssiValue(char *buf, size_t len) {
     }
 }
 
+// The controller's own clock (millis) at the last `calstrike` that landed, 0
+// before any (2.1.7). A listener that hears two strikes can take the time
+// between them from this clock, exact to the millisecond, instead of from when
+// Bluetooth delivered the replies: that is how strike delays are measured
+// without a USB cable. Read with `get calat` after each strike.
+static uint32_t s_calStrikeAtMs = 0;
+
 #define FACT_ROW(nm, fmt, expr) \
     { nm, true,  [](char *b, size_t n) { snprintf(b, n, fmt, expr); } }
 #define INT_ROW(nm, expr) \
@@ -1477,6 +1484,8 @@ static const SettingRow kSettingRows[] = {
     FACT_ROW("compproto",     "%d", 1),
     FACT_ROW("strikelag",     "%lu", (unsigned long)comp_lag_in_force()),
     FACT_ROW("delaykeys",     "%u", (unsigned)step_delay_keys()),
+    // The controller's millis() at the last calstrike that landed (0: none yet).
+    FACT_ROW("calat",         "%lu", (unsigned long)s_calStrikeAtMs),
     BOOL_ROW("leds",        g_ledsEnabled),
     INT_ROW ("ledmode",     appState.ledMode),
     INT_ROW ("ledbright",   appState.ledBrightness),
@@ -2342,11 +2351,13 @@ static void handleLine(char *line, ConsoleSource source) {
             Console.printf("  calstrike refused: too soon (one every %d ms)\n", CAL_STRIKE_GAP_MS);
             return;
         }
+        const uint32_t struckAt = millis();        // the coil is written inside calStrike, well within this ms
         if (!calStrike((uint8_t)note, (uint16_t)pwm, CAL_STRIKE_MS)) {
             Console.println("  calstrike refused: that key is busy or has no board");
             return;
         }
         s_lastCalMs = now ? now : 1;
+        s_calStrikeAtMs = struckAt ? struckAt : 1;
         s_lastNoteActivityMs = now;
         Console.printf("  calstrike %d at %d: struck for %d ms\n", note, pwm, CAL_STRIKE_MS);
     } else if (!strncmp(line, "velcurve ", 9)) {

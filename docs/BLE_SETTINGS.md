@@ -144,6 +144,7 @@ Read-only facts are prefixed `!`. Exact list and order:
 !compproto=1                        (velsmooth, strikecomp, stepdelay, strikebypass, holdpwm and holdafter exist, from 2.1.7)
 !strikelag=<ms>                     (the strike-delay lag in force now; 0 when compensation is not in force)
 !delaykeys=0..128                   (keys holding a strike-delay row)
+!calat=<ms>                         (the controller's millis() at the last calstrike that landed; 0 before any; from 2.1.7)
 leds=0|1
 ledmode=0..3
 ledbright=0..255
@@ -308,6 +309,14 @@ this piano".
 - `!strays`: the boot scan, re-probed whenever it is asked while every coil is verified off and no update or wave
   test runs (otherwise the last list). A probe is an address byte and a stop; nothing is written. The app offers
   "use it as C6 on this piano" when a board is MISSING and exactly one stray answers.
+
+**Measuring strike delays without a cable** (2.1.7, `!calat`). After a `calstrike` lands, `get calat` answers the
+controller's own `millis()` at that strike. A listener (the tablet's microphone) that hears two strikes takes the time
+between them from this clock, exact to the millisecond, rather than from when Bluetooth delivered the replies (a
+connection interval of jitter each). The difference in strike delay between two strikes is then
+(heard B − heard A) − (calat B − calat A), with no clock to synchronise: strike a reference (a key's loudest step) next
+to each soft step, and the same across keys. The two clocks drift apart by a few ms a minute, so compare strikes a few
+seconds apart, not minutes. Those differences, shifted so the smallest is 0, are the `stepdelay` rows.
 
 **Distinct loudness steps** (2026-11-18, 2.1.5; `!stepsproto=1` and `!stepkeys` follow `!ledrestproto`). Steven:
 "distinct notes of soft and hard", and the usable force window is tiny, so as many clearly different steps as it
