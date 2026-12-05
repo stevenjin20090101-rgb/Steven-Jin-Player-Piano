@@ -1,11 +1,11 @@
 {
-  "version": "2.1.6",
-  "build": "9c96b4b",
-  "binUrl": "https://github.com/stevenjin20090101-rgb/Steven-Jin-Player-Piano/releases/download/fw-v2.1.6/firmware-2.1.6.bin",
-  "sizeBytes": 1149664,
-  "sha256": "3d3ab8e5401a09382df862e359f1ce9520580f7524142e693a733fb42129259f",
-  "sig": "ZWSnNv4qfidI8uAlgKVp1/piBbmA8/HjRw9Vp23Loz9/bjkRmTDmj3C8GKBb4gkTcU0b8f+p3mOToSFC9D3xDg==",
+  "version": "2.1.7",
+  "build": "fc39ea9",
+  "binUrl": "https://github.com/stevenjin20090101-rgb/Steven-Jin-Player-Piano/releases/download/fw-v2.1.7/firmware-2.1.7.bin",
+  "sizeBytes": 1156896,
+  "sha256": "1e98e2ee1b5258b6e871d76ac90daab64b6e38d3e5155b24275d9d4e6e261fcc",
+  "sig": "c8ShOzXfVQWarfczMFQ6O1BnKtxytWrbBRTfFHaILXLKFHOXvqhJEma7YnokyII+8MNCt/4bY11Vln2GzBymBg==",
   "minAppVersionCode": 35,
-  "notes": "A board whose address switch is stuck can be set to answer elsewhere, on that piano only (the new piano's C6 at 0x4D).",
+  "notes": "Playing like a pianist: smoother loudness, notes that land on time and a lighter hold, each switched on from the app once the piano is measured. Nothing changes until then.",
   "usbOnly": false
 }
