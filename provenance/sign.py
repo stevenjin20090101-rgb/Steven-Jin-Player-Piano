@@ -15,7 +15,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 PRIV = os.path.expanduser("~/piano-authorship-PRIVATE-DO-NOT-SHARE.pem")
 
-EXCLUDE_DIRS = {".git", ".pio", ".vscode", ".claude"}
+# Not authored here: editor and build folders, Python environments and caches
+# (third-party packages), and the solenoid bench's measurement outputs.
+EXCLUDE_DIRS = {".git", ".pio", ".vscode", ".claude", ".venv", "__pycache__", "node_modules"}
+EXCLUDE_PATHS = {os.path.join("tools", "solenoid-bench", "results")}
 EXCLUDE_FILES = {"MANIFEST.txt", "MANIFEST.sig", ".DS_Store"}
 INCLUDE_EXT = {".cpp", ".h", ".hpp", ".c", ".html", ".md", ".ini", ".py",
                ".pem", ".json"}
@@ -43,7 +46,8 @@ def main():
 
     rows = []
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS
+                   and os.path.relpath(os.path.join(root, d), REPO) not in EXCLUDE_PATHS]
         for name in files:
             if name in EXCLUDE_FILES:
                 continue
