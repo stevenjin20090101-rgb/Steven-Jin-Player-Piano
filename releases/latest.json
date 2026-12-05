@@ -1,11 +1,11 @@
 {
-  "version": "2.1.7",
-  "build": "fc39ea9",
-  "binUrl": "https://github.com/stevenjin20090101-rgb/Steven-Jin-Player-Piano/releases/download/fw-v2.1.7/firmware-2.1.7.bin",
-  "sizeBytes": 1156896,
-  "sha256": "1e98e2ee1b5258b6e871d76ac90daab64b6e38d3e5155b24275d9d4e6e261fcc",
-  "sig": "c8ShOzXfVQWarfczMFQ6O1BnKtxytWrbBRTfFHaILXLKFHOXvqhJEma7YnokyII+8MNCt/4bY11Vln2GzBymBg==",
+  "version": "2.1.8",
+  "build": "6af97fd",
+  "binUrl": "https://github.com/stevenjin20090101-rgb/Steven-Jin-Player-Piano/releases/download/fw-v2.1.8/firmware-2.1.8.bin",
+  "sizeBytes": 1160752,
+  "sha256": "926d0e6e106940af77d0e24ca8584ef2d5fe9bde140558095e43701e36d531e0",
+  "sig": "4bWA6c3FMsr3ylBh9W687H0vjhn05InF9PeKZqqrXEGTM/uaWqYBuLDfA78u2FwFzuC8SI1mFMhTzqCB5Uc/Cg==",
   "minAppVersionCode": 35,
-  "notes": "Playing like a pianist: smoother loudness, notes that land on time and a lighter hold, each switched on from the app once the piano is measured. Nothing changes until then.",
+  "notes": "The hybrid: a soft note uses fine control only while its hammer is thrown, then the key is held at plain full power; the loudest level is plain full power; and a guard reads back every message to the boards and switches off any output that should not be on. Each is switched on from the app. Nothing changes until then.",
   "usbOnly": false
 }
